@@ -1,0 +1,10 @@
+apiVersion: nodemaintenance.zjp2000.github.io/v1beta1
+kind: NodeMaintenance
+metadata:
+  labels:
+    app.kubernetes.io/name: kube-node-maintenance
+    app.kubernetes.io/managed-by: kustomize
+  name: nodemaintenance-sample
+spec:
+  nodeName: replace-with-test-worker
+  reason: Test node maintenance

@@ -1,0 +1,8 @@
+resources:
+- issuer.yaml
+- certificate-webhook.yaml
+# Enable with the METRICS-WITH-CERTS replacements in config/default.
+#- certificate-metrics.yaml
+
+configurations:
+- kustomizeconfig.yaml
