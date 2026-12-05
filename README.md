@@ -4,7 +4,7 @@
 
 ## 行为
 
-- 创建集群级 `NodeMaintenance`：获取节点维护 Lease，禁止节点接受新调度，驱逐可驱逐的 Pod，并更新维护进度。
+- 创建集群级 `NodeMaintenance`：获取节点维护 Lease，添加 `nodemaintenance.zjp2000.github.io/drain:NoSchedule` 污点，禁止节点接受新调度，驱逐可驱逐的 Pod，并更新维护进度。
 - 删除 `NodeMaintenance`：finalizer 会清理维护污点、释放 Lease 并恢复调度。
 - 校验 webhook 拒绝不存在的节点、同一节点的重复维护请求，以及修改 `spec.nodeName`。
 
@@ -36,5 +36,7 @@ make docker-build IMG=kube-node-maintenance:dev
 kind load docker-image --name <测试集群名> kube-node-maintenance:dev
 make deploy IMG=kube-node-maintenance:dev
 ```
+
+部署时通过 `LEASE_NAMESPACE` 将节点维护 Lease 放在 operator 自己的命名空间（默认 `kube-node-maintenance-system`）。本地运行也可用 `LEASE_NAMESPACE=kube-node-maintenance-system make run` 指定。
 
 将 [示例](config/samples/nodemaintenance_v1beta1_nodemaintenance.yaml) 的 `spec.nodeName` 改为测试 worker 的名字，再用 `kubectl apply -k config/samples` 创建，`kubectl get nm -o yaml` 查看进度。卸载前先用 `kubectl delete -k config/samples` 删除维护请求并确认节点恢复，再执行 `make undeploy`。

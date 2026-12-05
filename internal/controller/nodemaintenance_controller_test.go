@@ -159,17 +159,17 @@ var _ = Describe("Node Maintenance", func() {
 				It("should keep the dummy taint", func() {
 					node := &corev1.Node{}
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, node)).To(Succeed())
-					Expect(isTaintExist(node, medik8sDrainTaint.Key, medik8sDrainTaint.Effect)).To(BeFalse())
+					Expect(isTaintExist(node, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
 					By("Adding drain taint")
 					Expect(AddOrRemoveTaint(drainer.Client, true, node, ctx)).To(Succeed())
 					taintedNode := &corev1.Node{}
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, taintedNode)).To(Succeed())
-					Expect(isTaintExist(taintedNode, medik8sDrainTaint.Key, medik8sDrainTaint.Effect)).To(BeTrue())
+					Expect(isTaintExist(taintedNode, drainTaint.Key, drainTaint.Effect)).To(BeTrue())
 					By("Removing drain taint")
 					Expect(AddOrRemoveTaint(drainer.Client, false, taintedNode, ctx)).To(Succeed())
 					unTaintedNode := &corev1.Node{}
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, unTaintedNode)).To(Succeed())
-					Expect(isTaintExist(unTaintedNode, medik8sDrainTaint.Key, medik8sDrainTaint.Effect)).To(BeFalse())
+					Expect(isTaintExist(unTaintedNode, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
 					By("Finding dummy taint")
 					Expect(isTaintExist(unTaintedNode, dummyTaintKey, corev1.TaintEffectPreferNoSchedule)).To(BeTrue())
 				})
@@ -222,7 +222,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(node.Spec.Unschedulable).To(Equal(true))
 
 				By("Check node taints")
-				Expect(isTaintExist(node, medik8sDrainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
+				Expect(isTaintExist(node, drainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
 				Expect(isTaintExist(node, nodeUnschedulableTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
 
 				By("Check add/remove Exclude remediation label")
@@ -336,7 +336,7 @@ var _ = Describe("Node Maintenance", func() {
 				node := &corev1.Node{}
 				Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, node)).To(Succeed())
 				Expect(node.Spec.Unschedulable).To(BeTrue())
-				Expect(isTaintExist(node, medik8sDrainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
+				Expect(isTaintExist(node, drainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
 				Expect(isTaintExist(node, nodeUnschedulableTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
 
 				verifyNoEvent(corev1.EventTypeWarning, utils.EventReasonFailedMaintenance, utils.EventMessageFailedMaintenance)
@@ -431,7 +431,7 @@ var _ = Describe("Node Maintenance", func() {
 					node := &corev1.Node{}
 					g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, node)).To(Succeed())
 					g.Expect(node.Spec.Unschedulable).To(BeFalse())
-					g.Expect(isTaintExist(node, medik8sDrainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeFalse())
+					g.Expect(isTaintExist(node, drainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeFalse())
 				}, 2*time.Second, defaultInterval).Should(Succeed())
 			})
 		})

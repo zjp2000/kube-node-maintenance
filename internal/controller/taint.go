@@ -14,12 +14,12 @@ import (
 )
 
 const (
-	medik8sDrainTaintKey      = "medik8s.io/drain"
+	drainTaintKey             = "nodemaintenance.zjp2000.github.io/drain"
 	nodeUnschedulableTaintKey = "node.kubernetes.io/unschedulable"
 )
 
-var medik8sDrainTaint = &corev1.Taint{
-	Key:    medik8sDrainTaintKey,
+var drainTaint = &corev1.Taint{
+	Key:    drainTaintKey,
 	Effect: corev1.TaintEffectNoSchedule,
 }
 
@@ -27,7 +27,7 @@ var nodeUnschedulableTaint = &corev1.Taint{
 	Key:    nodeUnschedulableTaintKey,
 	Effect: corev1.TaintEffectNoSchedule,
 }
-var maintenanceTaints = []corev1.Taint{*nodeUnschedulableTaint, *medik8sDrainTaint}
+var maintenanceTaints = []corev1.Taint{*nodeUnschedulableTaint, *drainTaint}
 
 func AddOrRemoveTaint(clientset kubernetes.Interface, add bool, node *corev1.Node, ctx context.Context) error {
 	taintStr := ""
@@ -65,7 +65,7 @@ func AddOrRemoveTaint(clientset kubernetes.Interface, add bool, node *corev1.Nod
 		return err
 	}
 
-	log.Infof("Applying %s taint %s on Node: %s", medik8sDrainTaint.Key, taintStr, node.Name)
+	log.Infof("Applying %s taint %s on Node: %s", drainTaint.Key, taintStr, node.Name)
 
 	test := fmt.Sprintf(`{ "op": "test", "path": "/spec/taints", "value": %s }`, string(oldTaints))
 	log.Infof("Patching taints on Node: %s", node.Name)
