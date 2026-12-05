@@ -19,13 +19,13 @@ make generate manifests
 make test
 ```
 
-端到端测试还需要 Docker、kind 和 kubectl。它会创建一个独立的 kind 集群和 kubeconfig，安装 cert-manager，验证 cordon、webhook 拒绝、PDB 阻止驱逐及解除后重试、删除维护请求后恢复调度，最后删除测试集群：
+端到端测试还需要 Docker、kind、kubectl 和 curl。它会创建一个独立的 kind 集群和 kubeconfig，安装 cert-manager，验证 cordon、webhook 拒绝、PDB 阻止驱逐及解除后重试、删除维护请求后恢复调度，最后删除测试集群：
 
 ```sh
 make test-e2e
 ```
 
-也可用 `make test-e2e IMG=kube-node-maintenance:dev` 测试本地已构建的带版本标签的镜像。
+冒烟测试使用 cert-manager `v1.18.2` 的官方安装清单，三个容器镜像由 kind 节点直接从华为云 SWR 拉取。也可用 `make test-e2e IMG=kube-node-maintenance:dev` 测试本地已构建的带版本标签的镜像。
 
 ## 手动部署
 

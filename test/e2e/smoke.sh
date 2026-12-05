@@ -39,7 +39,11 @@ YAML
 kubectl cordon "$worker"
 docker image inspect busybox:1.37 >/dev/null 2>&1 || docker pull busybox:1.37
 "$kind" load docker-image --name "$cluster" "$image" busybox:1.37
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+
+curl -fsSL --retry 2 --max-time 60 -o "$work/cert-manager.yaml" \
+    https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml
+sed -E 's|^([[:blank:]]*image:[[:blank:]]+"?)quay\.io/jetstack/|\1swr.cn-north-4.myhuaweicloud.com/ddn-k8s/quay.io/jetstack/|' \
+    "$work/cert-manager.yaml" | kubectl apply -f -
 for deployment in cert-manager cert-manager-cainjector cert-manager-webhook; do
     kubectl -n cert-manager rollout status "deployment/$deployment" --timeout=240s
 done
