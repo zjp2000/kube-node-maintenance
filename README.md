@@ -45,7 +45,7 @@ kubectl apply -k config/samples
 kubectl get nm nodemaintenance-sample -o yaml
 ```
 
-`nm` 是 `NodeMaintenance` 的缩写。查看 `status.phase` 和 `status.drainProgress` 判断排空进度；若进度停滞，检查 `status.lastError` 和 `status.pendingPodsRefs`。`Succeeded` 表示排空完成，节点仍不可调度。
+`nm` 是 `NodeMaintenance` 的缩写。查看 `status.phase` 和 `status.drainProgress` 判断首次排空进度；若驱逐受阻，检查 `status.lastError` 和 `status.pendingPodsRefs`。`Succeeded` 表示首次排空完成。节点仍不可调度，后来绑定到节点的可驱逐 Pod 也会在后续检查中被驱逐。
 
 维护结束后，删除请求并确认节点不再显示 `SchedulingDisabled`：
 

@@ -89,16 +89,16 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
 
-	mockManager, _ := lease.NewManager(k8sClient, "")
+	leaseManager, err := lease.NewManager(k8sClient, LeaseHolderIdentity)
+	Expect(err).NotTo(HaveOccurred())
 	fakeRecorder = record.NewFakeRecorder(20)
 	// Create a ReconcileNodeMaintenance object with the scheme and fake client
 	r = &NodeMaintenanceReconciler{
 		Client:       k8sClient,
 		Scheme:       scheme.Scheme,
 		MgrConfig:    cfg,
-		LeaseManager: &mockLeaseManager{Manager: mockManager},
+		LeaseManager: &mockLeaseManager{Manager: leaseManager},
 		Recorder:     fakeRecorder,
-		logger:       ctrl.Log.WithName("unit test"),
 	}
 	ctx, cancel = context.WithCancel(ctrl.SetupSignalHandler())
 	drainer, err = createDrainer(ctx, cfg)
