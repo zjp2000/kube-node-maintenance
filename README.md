@@ -1,14 +1,11 @@
 # kube-node-maintenance
 
-个人 Kubernetes 测试项目，使用 Kubebuilder v4.16.0 脚手架。第一版移植自 [medik8s/node-maintenance-operator @ c436117d](https://github.com/medik8s/node-maintenance-operator/tree/c436117df87d81dc408a5a69a987e8ae7effde60)，保留 Apache-2.0 许可证。API group、项目路径、运行入口和部署配置已适配本仓库；未移植 OLM、Scorecard 和 OpenShift 专用 TLS 配置。
+基于 `NodeMaintenance` 自定义资源的 Kubernetes 节点维护控制器，仅用于隔离测试集群。项目使用 Kubebuilder v4.16.0，移植自 [medik8s/node-maintenance-operator @ c436117d](https://github.com/medik8s/node-maintenance-operator/tree/c436117df87d81dc408a5a69a987e8ae7effde60)，保留 [Apache-2.0 许可证](LICENSE)。
 
-## 行为
+- **开始维护**：创建 `NodeMaintenance` 后，控制器禁止目标节点接收常规调度（cordon），并驱逐可驱逐的 Pod（drain）。
+- **结束维护**：删除 `NodeMaintenance` 后，控制器清除维护污点、恢复调度（uncordon）并释放节点维护 Lease。
 
-- 创建集群级 `NodeMaintenance`：获取节点维护 Lease，添加 `nodemaintenance.zjp2000.github.io/drain:NoSchedule` 污点，禁止节点接受新调度，驱逐可驱逐的 Pod，并更新维护进度。
-- 删除 `NodeMaintenance`：finalizer 会清理维护污点、释放 Lease 并恢复调度。
-- 校验 webhook 拒绝不存在的节点、同一节点的重复维护请求，以及修改 `spec.nodeName`。
-
-**只在隔离的测试集群使用。** 维护会实际驱逐 Pod，包括使用 `emptyDir` 的 Pod；不要和上游 NMO 同时管理同一个集群。
+**只对测试 worker 节点操作。** 驱逐会丢失 `emptyDir` 中的数据，没有控制器管理的 Pod 可能不会重建。不要与上游 NMO 同时管理同一个集群。实现细节见[架构说明](ARCHITECTURE.md)。
 
 ## 开发和测试
 
@@ -19,7 +16,7 @@ make generate manifests
 make test
 ```
 
-端到端测试还需要 Docker、kind、kubectl 和 curl。它会创建一个独立的 kind 集群和 kubeconfig，安装 cert-manager，验证 cordon、webhook 拒绝、PDB 阻止驱逐及解除后重试、删除维护请求后恢复调度，最后删除测试集群：
+端到端测试需要 Docker、kind、kubectl 和 curl。它会创建并清理独立的 kind 集群，验证禁止调度、准入校验、PDB 阻止驱逐与解除后的重试，以及结束维护后恢复调度：
 
 ```sh
 make test-e2e
@@ -39,4 +36,22 @@ make deploy IMG=kube-node-maintenance:dev
 
 部署时通过 `LEASE_NAMESPACE` 将节点维护 Lease 放在 operator 自己的命名空间（默认 `kube-node-maintenance-system`）。本地运行也可用 `LEASE_NAMESPACE=kube-node-maintenance-system make run` 指定。
 
-将 [示例](config/samples/nodemaintenance_v1beta1_nodemaintenance.yaml) 的 `spec.nodeName` 改为测试 worker 的名字，再用 `kubectl apply -k config/samples` 创建，`kubectl get nm -o yaml` 查看进度。卸载前先用 `kubectl delete -k config/samples` 删除维护请求并确认节点恢复，再执行 `make undeploy`。
+## 开始与结束节点维护
+
+在 [示例清单](config/samples/nodemaintenance_v1beta1_nodemaintenance.yaml) 中，将必填的 `spec.nodeName` 改为测试 worker 的名字；`spec.reason` 可选，用于记录维护原因。
+
+```sh
+kubectl apply -k config/samples
+kubectl get nm nodemaintenance-sample -o yaml
+```
+
+`nm` 是 `NodeMaintenance` 的缩写。查看 `status.phase` 和 `status.drainProgress` 判断排空进度；若进度停滞，检查 `status.lastError` 和 `status.pendingPodsRefs`。`Succeeded` 表示排空完成，节点仍不可调度。
+
+维护结束后，删除请求并确认节点不再显示 `SchedulingDisabled`：
+
+```sh
+kubectl delete nm nodemaintenance-sample
+kubectl get nodes
+```
+
+如需卸载控制器，先确认所有维护请求都已删除且节点已恢复调度，再执行 `make undeploy`。
