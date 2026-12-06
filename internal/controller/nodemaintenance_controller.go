@@ -111,7 +111,7 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		} else if err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.clearMaintenance(ctx, node); err != nil {
+		if err := r.clearMaintenance(ctx, node, nm.Status.OriginalScheduling); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, r.syncFinalizer(ctx, nm, false)
@@ -139,7 +139,7 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	before = nm.Status.DeepCopy()
-	result, err := r.reconcileMaintenance(ctx, nm, drainer)
+	result, err := r.reconcileMaintenance(ctx, nm, drainer, before)
 	if err != nil {
 		nm.Status.LastError = err.Error()
 	}
@@ -149,7 +149,7 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return result, err
 }
 
-func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm *v1beta1.NodeMaintenance, drainer *drain.Helper) (ctrl.Result, error) {
+func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm *v1beta1.NodeMaintenance, drainer *drain.Helper, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, error) {
 	node, err := drainer.Client.CoreV1().Nodes().Get(ctx, nm.Spec.NodeName, metav1.GetOptions{})
 	if apiErrors.IsNotFound(err) {
 		nm.Status.Phase = v1beta1.MaintenanceFailed
@@ -161,7 +161,7 @@ func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm
 	}
 
 	if nm.Status.ErrorOnLeaseCount > maxAllowedErrorToUpdateOwnedLease {
-		if err := r.clearMaintenance(ctx, node); err != nil {
+		if err := r.clearMaintenance(ctx, node, nm.Status.OriginalScheduling); err != nil {
 			return ctrl.Result{}, fmt.Errorf("clean up after losing lease: %w", err)
 		}
 		nm.Status.Phase = v1beta1.MaintenanceFailed
@@ -182,10 +182,23 @@ func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm
 	}
 	nm.Status.ErrorOnLeaseCount = 0
 
+	if nm.Status.OriginalScheduling == v1beta1.SchedulingPending {
+		nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
+		if node.Spec.Unschedulable {
+			nm.Status.OriginalScheduling = v1beta1.SchedulingCordoned
+		}
+		// Persist the snapshot before making any changes to the node.
+		if err := r.syncStatus(ctx, nm, before); err != nil {
+			nm.Status.OriginalScheduling = v1beta1.SchedulingPending
+			return ctrl.Result{}, fmt.Errorf("save original scheduling state: %w", err)
+		}
+		nm.Status.DeepCopyInto(before)
+	}
+
 	if err := r.syncLabel(ctx, node, true); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.syncTaint(ctx, node, true); err != nil {
+	if err := r.syncTaints(ctx, node, true, nodeUnschedulableTaint, drainTaint); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.syncCordon(ctx, node, true); err != nil {
@@ -327,13 +340,23 @@ func (r *NodeMaintenanceReconciler) syncCordon(ctx context.Context, node *corev1
 	return nil
 }
 
-func (r *NodeMaintenanceReconciler) clearMaintenance(ctx context.Context, node *corev1.Node) error {
+// clearMaintenance restores scheduling only when the original state is known.
+func (r *NodeMaintenanceReconciler) clearMaintenance(ctx context.Context, node *corev1.Node, original v1beta1.SchedulingState) error {
 	if node.UID != "" {
-		// Uncordon first so the node controller doesn't re-add the unschedulable taint.
-		if err := r.syncCordon(ctx, node, false); err != nil {
-			return err
+		taints := []corev1.Taint{drainTaint}
+		switch original {
+		case v1beta1.SchedulingCordoned:
+			if err := r.syncCordon(ctx, node, true); err != nil {
+				return err
+			}
+		case v1beta1.SchedulingUncordoned:
+			// Uncordon first so the node controller doesn't re-add the unschedulable taint.
+			if err := r.syncCordon(ctx, node, false); err != nil {
+				return err
+			}
+			taints = append(taints, nodeUnschedulableTaint)
 		}
-		if err := r.syncTaint(ctx, node, false); err != nil {
+		if err := r.syncTaints(ctx, node, false, taints...); err != nil {
 			return err
 		}
 		if err := r.syncLabel(ctx, node, false); err != nil {
@@ -359,6 +382,7 @@ func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, dra
 	}
 
 	nm.Status.Phase = v1beta1.MaintenanceRunning
+	nm.Status.OriginalScheduling = v1beta1.SchedulingPending
 	nm.Status.PendingPods = GetPodNameList(pending.Pods())
 	nm.Status.PendingPodsRefs = GetPodRefList(pending.Pods())
 	nm.Status.EvictionPods = len(nm.Status.PendingPods)
@@ -393,7 +417,8 @@ func (r *NodeMaintenanceReconciler) syncStatus(ctx context.Context, nm *v1beta1.
 		return nil
 	}
 	nm.Status.LastUpdate = metav1.Now()
-	if err := r.Status().Update(ctx, nm); err != nil {
+	// Reject outdated CRDs instead of silently dropping the scheduling snapshot.
+	if err := r.Status().Update(ctx, nm, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
 		return err
 	}
 	if before.Phase != nm.Status.Phase {

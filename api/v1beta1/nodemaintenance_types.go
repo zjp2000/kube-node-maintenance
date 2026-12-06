@@ -43,6 +43,16 @@ const (
 	MaintenanceFailed MaintenancePhase = "Failed"
 )
 
+// SchedulingState records the node's scheduling state before maintenance.
+// +kubebuilder:validation:Enum=Pending;Cordoned;Uncordoned
+type SchedulingState string
+
+const (
+	SchedulingPending    SchedulingState = "Pending"
+	SchedulingCordoned   SchedulingState = "Cordoned"
+	SchedulingUncordoned SchedulingState = "Uncordoned"
+)
+
 // NodeMaintenanceSpec defines the desired state of NodeMaintenance
 type NodeMaintenanceSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
@@ -72,6 +82,8 @@ type NodeMaintenanceStatus struct {
 
 	// Phase is the represtation of the maintenance progress (Running,Succeeded,Failed)
 	Phase MaintenancePhase `json:"phase,omitempty"`
+	// OriginalScheduling is Pending until the controller acquires the Lease and records the node's scheduling state. Omitted for legacy requests without a snapshot.
+	OriginalScheduling SchedulingState `json:"originalScheduling,omitempty"`
 	// Percentage completion of draining the node
 	DrainProgress int `json:"drainProgress,omitempty"`
 	// The last time the status has been updated

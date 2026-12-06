@@ -1,9 +1,9 @@
 # kube-node-maintenance
 
-基于 `NodeMaintenance` 自定义资源的 Kubernetes 节点维护控制器，仅用于隔离测试集群。项目使用 Kubebuilder v4.16.0，移植自 [medik8s/node-maintenance-operator @ c436117d](https://github.com/medik8s/node-maintenance-operator/tree/c436117df87d81dc408a5a69a987e8ae7effde60)，保留 [Apache-2.0 许可证](LICENSE)。
+基于 `NodeMaintenance` 自定义资源的 Kubernetes 节点维护控制器，仅用于隔离测试集群。项目使用 Kubebuilder v4.16.0。
 
 - **开始维护**：创建 `NodeMaintenance` 后，控制器禁止目标节点接收常规调度（cordon），并驱逐可驱逐的 Pod（drain）。
-- **结束维护**：删除 `NodeMaintenance` 后，控制器清除维护污点、恢复调度（uncordon）并释放节点维护 Lease。
+- **结束维护**：删除 `NodeMaintenance` 后，控制器撤销维护设置、恢复节点维护前的调度状态，并释放节点维护 Lease。原本已 cordon 的节点不会被 uncordon。
 
 **只对测试 worker 节点操作。** 驱逐会丢失 `emptyDir` 中的数据，没有控制器管理的 Pod 可能不会重建。不要与上游 NMO 同时管理同一个集群。实现细节见[架构说明](ARCHITECTURE.md)。
 
@@ -47,11 +47,13 @@ kubectl get nm nodemaintenance-sample -o yaml
 
 `nm` 是 `NodeMaintenance` 的缩写。查看 `status.phase` 和 `status.drainProgress` 判断首次排空进度；若驱逐受阻，检查 `status.lastError` 和 `status.pendingPodsRefs`。`Succeeded` 表示首次排空完成。节点仍不可调度，后来绑定到节点的可驱逐 Pod 也会在后续检查中被驱逐。
 
-维护结束后，删除请求并确认节点不再显示 `SchedulingDisabled`：
+维护结束后，删除请求并确认节点恢复到维护前的调度状态：
 
 ```sh
 kubectl delete nm nodemaintenance-sample
 kubectl get nodes
 ```
 
-如需卸载控制器，先确认所有维护请求都已删除且节点已恢复调度，再执行 `make undeploy`。
+升级控制器前先更新 CRD（`make install`）。旧版创建且已开始维护的请求可能没有调度快照。删除这类请求不会自动 uncordon，需要人工确认是否恢复调度。
+
+如需卸载控制器，先确认所有维护请求都已删除且节点调度状态符合预期，再执行 `make undeploy`。

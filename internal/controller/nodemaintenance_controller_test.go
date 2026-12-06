@@ -134,12 +134,12 @@ var _ = Describe("Node Maintenance", func() {
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, node)).To(Succeed())
 					Expect(isTaintExist(node, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
 					By("Adding drain taint")
-					Expect(r.syncTaint(ctx, node, true)).To(Succeed())
+					Expect(r.syncTaints(ctx, node, true, nodeUnschedulableTaint, drainTaint)).To(Succeed())
 					taintedNode := &corev1.Node{}
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, taintedNode)).To(Succeed())
 					Expect(isTaintExist(taintedNode, drainTaint.Key, drainTaint.Effect)).To(BeTrue())
 					By("Removing drain taint")
-					Expect(r.syncTaint(ctx, taintedNode, false)).To(Succeed())
+					Expect(r.syncTaints(ctx, taintedNode, false, nodeUnschedulableTaint, drainTaint)).To(Succeed())
 					unTaintedNode := &corev1.Node{}
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, unTaintedNode)).To(Succeed())
 					Expect(isTaintExist(unTaintedNode, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
@@ -147,6 +147,18 @@ var _ = Describe("Node Maintenance", func() {
 					Expect(isTaintExist(unTaintedNode, dummyTaintKey, corev1.TaintEffectPreferNoSchedule)).To(BeTrue())
 				})
 			})
+		})
+
+		It("should not open scheduling during cleanup without a snapshot", func() {
+			nodeOne.Spec.Unschedulable = true
+			nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, nodeUnschedulableTaint, drainTaint)
+			Expect(k8sClient.Create(ctx, nodeOne)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, ctx, nodeOne)
+
+			Expect(r.clearMaintenance(ctx, nodeOne, "")).To(Succeed())
+			Expect(nodeOne.Spec.Unschedulable).To(BeTrue())
+			Expect(nodeOne.Spec.Taints).To(ContainElement(nodeUnschedulableTaint))
+			Expect(nodeOne.Spec.Taints).NotTo(ContainElement(drainTaint))
 		})
 	})
 
@@ -180,6 +192,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
 
 				Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceSucceeded))
+				Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
 				Expect(len(maintenance.Status.PendingPods)).To(Equal(0))
 				Expect(len(maintenance.Status.PendingPodsRefs)).To(Equal(0))
 				Expect(maintenance.Status.EvictionPods).To(Equal(2))
@@ -254,12 +267,43 @@ var _ = Describe("Node Maintenance", func() {
 					g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, nmKey, current))).To(BeTrue())
 					g.Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
 					g.Expect(currentNode.Spec.Unschedulable).To(BeFalse())
+					g.Expect(currentNode.Spec.Taints).NotTo(ContainElement(nodeUnschedulableTaint))
 					g.Expect(isTaintExist(currentNode, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
 					g.Expect(currentNode.Labels).NotTo(HaveKey(commonLabels.ExcludeFromRemediation))
 					_, err := r.LeaseManager.GetLease(ctx, node)
 					g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonRemovedMaintenance, utils.EventMessageRemovedMaintenance)
+			})
+		})
+		When("the node was already cordoned", func() {
+			BeforeEach(func() {
+				nodeOne.Spec.Unschedulable = true
+				nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, nodeUnschedulableTaint)
+				Expect(k8sClient.Update(ctx, nodeOne)).To(Succeed())
+
+				nm = getTestNM("node-maintenance-precordoned", taintedNodeName)
+				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
+				DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed()) })
+			})
+			It("should leave the node cordoned after deletion", func() {
+				maintenance := &v1beta1.NodeMaintenance{}
+				nmKey := client.ObjectKeyFromObject(nm)
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, nmKey, maintenance)).To(Succeed())
+					g.Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingCordoned))
+					g.Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceSucceeded))
+				}, defaultTimeout, defaultInterval).Should(Succeed())
+
+				Expect(k8sClient.Delete(ctx, nm)).To(Succeed())
+				Eventually(func() bool {
+					return apierrors.IsNotFound(k8sClient.Get(ctx, nmKey, maintenance))
+				}, defaultTimeout, defaultInterval).Should(BeTrue())
+				node := &corev1.Node{}
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOne), node)).To(Succeed())
+				Expect(node.Spec.Unschedulable).To(BeTrue())
+				Expect(node.Spec.Taints).To(ContainElement(nodeUnschedulableTaint))
+				Expect(node.Spec.Taints).NotTo(ContainElement(drainTaint))
 			})
 		})
 		When("nm CR is invalid for a missing node", func() {
@@ -316,6 +360,11 @@ var _ = Describe("Node Maintenance", func() {
 
 				By("Verifying maintenance stays in Running phase, not Failed")
 				Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceRunning))
+				Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingPending))
+				node := &corev1.Node{}
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOne), node)).To(Succeed())
+				Expect(node.Spec.Unschedulable).To(BeFalse())
+				Expect(node.Spec.Taints).NotTo(ContainElement(drainTaint))
 				verifyNoEvent(corev1.EventTypeWarning, utils.EventReasonFailedMaintenance, utils.EventMessageFailedMaintenance)
 			})
 		})

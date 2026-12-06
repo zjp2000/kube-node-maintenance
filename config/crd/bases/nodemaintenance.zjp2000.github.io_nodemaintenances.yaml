@@ -71,6 +71,15 @@ spec:
                 description: The last time the status has been updated
                 format: date-time
                 type: string
+              originalScheduling:
+                description: OriginalScheduling is Pending until the controller acquires
+                  the Lease and records the node's scheduling state. Omitted for legacy
+                  requests without a snapshot.
+                enum:
+                - Pending
+                - Cordoned
+                - Uncordoned
+                type: string
               pendingPods:
                 description: PendingPods is a list of pending pods for eviction
                 items:

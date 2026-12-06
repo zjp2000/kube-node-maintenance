@@ -15,11 +15,10 @@ const (
 
 var drainTaint = corev1.Taint{Key: drainTaintKey, Effect: corev1.TaintEffectNoSchedule}
 var nodeUnschedulableTaint = corev1.Taint{Key: nodeUnschedulableTaintKey, Effect: corev1.TaintEffectNoSchedule}
-var maintenanceTaints = []corev1.Taint{nodeUnschedulableTaint, drainTaint}
 
-func (r *NodeMaintenanceReconciler) syncTaint(ctx context.Context, node *corev1.Node, want bool) error {
+func (r *NodeMaintenanceReconciler) syncTaints(ctx context.Context, node *corev1.Node, want bool, targets ...corev1.Taint) error {
 	taints := slices.Clone(node.Spec.Taints)
-	for _, taint := range maintenanceTaints {
+	for _, taint := range targets {
 		matches := func(existing corev1.Taint) bool { return taint.MatchTaint(&existing) }
 		if want {
 			if !slices.ContainsFunc(taints, matches) {
