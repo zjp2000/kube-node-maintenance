@@ -42,7 +42,6 @@
 | `pendingPods`、`pendingPodsRefs` | 剩余待驱逐 Pod 的名称，以及包含命名空间和名称的引用。 |
 | `totalpods`、`evictionPods` | 维护开始时节点上的 Pod 总数和待驱逐数。 |
 | `lastError`、`lastUpdate` | 最近记录的错误和状态更新时间；排空成功不清空历史错误。 |
-| `errorOnLeaseCount` | 已废弃，仅为兼容旧资源保留，不再用于判断维护失败；正常维护取得 Lease 后清零。 |
 
 ## 运行与部署
 

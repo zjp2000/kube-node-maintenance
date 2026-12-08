@@ -50,7 +50,6 @@ func TestReconcileLeaseAcquisitionFailure(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
 			nm, node := leaseTestObjects(tc.deleting)
-			nm.Status.ErrorOnLeaseCount = 5 // Legacy counters do not block reconciliation.
 			var calls atomic.Int32
 			lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
 				calls.Add(1)
@@ -76,7 +75,6 @@ func TestReconcileLeaseAcquisitionFailure(t *testing.T) {
 			g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 			g.Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
 			g.Expect(nm.Status.Phase).To(Equal(v1beta1.MaintenanceRunning))
-			g.Expect(nm.Status.ErrorOnLeaseCount).To(Equal(5))
 			if tc.requeue != 0 {
 				g.Expect(nm.Status.LastError).To(BeEmpty())
 			}

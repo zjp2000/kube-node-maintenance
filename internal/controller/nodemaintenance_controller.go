@@ -146,7 +146,6 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		drainer.Ctx = workCtx
 		drainer.Client = drainClient{Interface: drainer.Client, ctx: workCtx}
-		nm.Status.ErrorOnLeaseCount = 0
 		return r.reconcileMaintenance(workCtx, nm, latest, drainer, before)
 	})
 	if err := r.finishStatus(ctx, nm, before, err); err != nil {

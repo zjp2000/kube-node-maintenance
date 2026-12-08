@@ -1,4 +1,3 @@
-// Adapted from github.com/medik8s/common/pkg/lease v1.17.0 (Apache-2.0; see LICENSE).
 // Modified for the local namespace and controller API.
 
 package lease

@@ -169,7 +169,6 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(maintenance.Status.DrainProgress).To(Equal(100))
 				Expect(maintenance.Status.LastError).To(Equal(""))
 				Expect(maintenance.Status.LastUpdate).NotTo(BeZero())
-				Expect(maintenance.Status.ErrorOnLeaseCount).To(Equal(0))
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonSucceedMaintenance, utils.EventMessageSucceedMaintenance)
 
 				By("Check whether node was cordoned")
@@ -294,7 +293,6 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(maintenance.Status.DrainProgress).To(Equal(0))
 				Expect(maintenance.Status.LastError).To(Equal(fmt.Sprintf("nodes \"%s\" not found", invalidNodeName)))
 				Expect(maintenance.Status.LastUpdate).NotTo(BeZero())
-				Expect(maintenance.Status.ErrorOnLeaseCount).To(Equal(0))
 				Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceFailed))
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)
 				verifyEvent(corev1.EventTypeWarning, utils.EventReasonFailedMaintenance, utils.EventMessageFailedMaintenance)
