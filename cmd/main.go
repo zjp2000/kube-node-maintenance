@@ -21,8 +21,6 @@ import (
 	"flag"
 	"os"
 
-	"github.com/medik8s/common/pkg/lease"
-
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -41,7 +39,7 @@ import (
 	nodemaintenancev1beta1 "github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 	"github.com/zjp2000/kube-node-maintenance/internal/controller"
 	webhookv1beta1 "github.com/zjp2000/kube-node-maintenance/internal/webhook/v1beta1"
-	"github.com/zjp2000/kube-node-maintenance/pkg/utils"
+	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -208,12 +206,7 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodemaintenance")
 		os.Exit(1)
 	}
-	platform, err := utils.NewOpenshiftValidator(mgr.GetConfig())
-	if err != nil {
-		setupLog.Error(err, "Failed to discover cluster platform")
-		os.Exit(1)
-	}
-	if err := webhookv1beta1.SetupNodeMaintenanceWebhookWithManager(platform.IsOpenshiftSupported(), mgr); err != nil {
+	if err := webhookv1beta1.SetupNodeMaintenanceWebhookWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create webhook", "webhook", "NodeMaintenance")
 		os.Exit(1)
 	}

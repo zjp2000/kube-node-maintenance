@@ -22,13 +22,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/medik8s/common/pkg/etcd"
-	"github.com/medik8s/common/pkg/nodes"
-
 	corev1 "k8s.io/api/core/v1"
-	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,16 +33,9 @@ import (
 )
 
 const (
-	errorNodeNotExists               = "invalid nodeName, no node with name %s found"
-	errorNodeMaintenanceExists       = "invalid nodeName, a NodeMaintenance for node %s already exists"
-	errorControlPlaneQuorumViolation = "can not put master/control-plane node into maintenance at this moment, disrupting node %s will violate etcd quorum"
-	errorNodeNameUpdateForbidden     = "updating spec.NodeName isn't allowed"
-)
-
-const (
-	etcdQuorumPDBNewName   = "etcd-guard-pdb"    // The new name of the PDB - From OCP 4.11
-	etcdQuorumPDBOldName   = "etcd-quorum-guard" // The old name of the PDB - Up to OCP 4.10
-	etcdQuorumPDBNamespace = "openshift-etcd"
+	errorNodeNotExists           = "invalid nodeName, no node with name %s found"
+	errorNodeMaintenanceExists   = "invalid nodeName, a NodeMaintenance for node %s already exists"
+	errorNodeNameUpdateForbidden = "updating spec.NodeName isn't allowed"
 )
 
 // log is for logging in this package.
@@ -55,12 +43,9 @@ var nodemaintenancelog = logf.Log.WithName("nodemaintenance-resource")
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
 
-func SetupNodeMaintenanceWebhookWithManager(isOpenShift bool, mgr ctrl.Manager) error {
+func SetupNodeMaintenanceWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &nodemaintenancev1beta1.NodeMaintenance{}).
-		WithValidator(&nodeMaintenanceValidator{
-			client:      mgr.GetClient(),
-			isOpenShift: isOpenShift,
-		}).
+		WithValidator(&nodeMaintenanceValidator{client: mgr.GetClient()}).
 		Complete()
 }
 
@@ -68,8 +53,7 @@ func SetupNodeMaintenanceWebhookWithManager(isOpenShift bool, mgr ctrl.Manager) 
 //+kubebuilder:webhook:path=/validate-nodemaintenance-zjp2000-github-io-v1beta1-nodemaintenance,mutating=false,failurePolicy=fail,sideEffects=None,groups=nodemaintenance.zjp2000.github.io,resources=nodemaintenances,verbs=create;update,versions=v1beta1,name=vnodemaintenance.zjp2000.github.io,admissionReviewVersions=v1
 
 type nodeMaintenanceValidator struct {
-	client      client.Client
-	isOpenShift bool
+	client client.Client
 }
 
 var _ admission.Validator[*nodemaintenancev1beta1.NodeMaintenance] = &nodeMaintenanceValidator{}
@@ -87,12 +71,6 @@ func (v *nodeMaintenanceValidator) ValidateCreate(_ context.Context, nm *nodemai
 
 	// Validate that no NodeMaintenance for given node exists yet
 	if err := v.validateNoNodeMaintenanceExists(nodeName); err != nil {
-		nodemaintenancelog.Info("validation failed", "nmName", nm.Name, "nodeName", nodeName, "error", err)
-		return nil, err
-	}
-
-	// Validate that NodeMaintenance for control-plane nodes don't violate quorum
-	if err := v.validateControlPlaneQuorum(nodeName); err != nil {
 		nodemaintenancelog.Info("validation failed", "nmName", nm.Name, "nodeName", nodeName, "error", err)
 		return nil, err
 	}
@@ -117,10 +95,11 @@ func (v *nodeMaintenanceValidator) ValidateDelete(_ context.Context, nm *nodemai
 }
 
 func (v *nodeMaintenanceValidator) validateNodeExists(nodeName string) error {
-	if node, err := getNode(nodeName, v.client); err != nil {
-		return fmt.Errorf("could not get node for validating spec.NodeName, please try again: %v", err)
-	} else if node == nil {
-		return fmt.Errorf(errorNodeNotExists, nodeName)
+	if err := v.client.Get(context.TODO(), client.ObjectKey{Name: nodeName}, &corev1.Node{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf(errorNodeNotExists, nodeName)
+		}
+		return fmt.Errorf("could not get node for validating spec.NodeName, please try again: %w", err)
 	}
 	return nil
 }
@@ -138,77 +117,4 @@ func (v *nodeMaintenanceValidator) validateNoNodeMaintenanceExists(nodeName stri
 	}
 
 	return nil
-}
-
-func (v *nodeMaintenanceValidator) validateControlPlaneQuorum(nodeName string) error {
-	if !v.isOpenShift {
-		hasEtcdQuorumPDB, err := v.hasEtcdQuorumPDB()
-		if err != nil {
-			return fmt.Errorf("could not check for etcd quorum PDB, please try again: %v", err)
-		}
-		if !hasEtcdQuorumPDB {
-			nodemaintenancelog.Info("Cluster does not have etcd quorum PDB, thus we can't assess control-plane quorum violation")
-			return nil
-		}
-		nodemaintenancelog.Info("Cluster has an etcd quorum PDB; enabling control-plane quorum validation")
-	}
-	// Check whether the node is a control-plane node on a cluster guarded by an etcd PDB.
-	node, err := getNode(nodeName, v.client)
-	if err != nil {
-		return fmt.Errorf("could not get node for master/control-plane quorum validation, please try again: %v", err)
-	} else if node == nil {
-		// this should have been catched already, but just in case
-		return fmt.Errorf(errorNodeNotExists, nodeName)
-	} else if !nodes.IsControlPlane(node) {
-		// not a control-plane node, nothing to do
-		return nil
-	}
-	// The node is a control-plane node on OpenShift
-	// now we check if adding nm CR for this node will disrupt control-plane quorum
-	isDisruptionAllowed, err := etcd.IsEtcdDisruptionAllowed(context.Background(), v.client, nodemaintenancelog, node)
-	if err != nil {
-		return err
-	}
-	if !isDisruptionAllowed {
-		return fmt.Errorf(errorControlPlaneQuorumViolation, nodeName)
-	}
-	return nil
-}
-
-// hasEtcdQuorumPDB reports whether the cluster has an etcd quorum guard PDB.
-// The PDB is looked up in etcdQuorumPDBNamespace only, because that is also the
-// namespace hardcoded by medik8s/common's etcd.IsEtcdDisruptionAllowed, which
-// performs the actual quorum calculation. Non-OpenShift clusters therefore have
-// to deploy the guard PDB there as well. Making the namespace configurable
-// requires a change in medik8s/common first.
-func (v *nodeMaintenanceValidator) hasEtcdQuorumPDB() (bool, error) {
-	for _, name := range []string{etcdQuorumPDBNewName, etcdQuorumPDBOldName} {
-		pdb := &policyv1.PodDisruptionBudget{}
-		err := v.client.Get(context.TODO(), types.NamespacedName{
-			Namespace: etcdQuorumPDBNamespace,
-			Name:      name,
-		}, pdb)
-		if err == nil {
-			return true, nil
-		}
-		if !apierrors.IsNotFound(err) {
-			return false, err
-		}
-	}
-	return false, nil
-}
-
-// getNode returns a node if it exists, otherwise it returns nil
-func getNode(nodeName string, client client.Client) (*corev1.Node, error) {
-	var node corev1.Node
-	key := types.NamespacedName{
-		Name: nodeName,
-	}
-	if err := client.Get(context.TODO(), key, &node); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("could not get node: %v", err)
-	}
-	return &node, nil
 }

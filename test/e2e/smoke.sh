@@ -87,7 +87,7 @@ kubectl wait "node/$worker" --for=jsonpath='{.spec.unschedulable}'=true --timeou
 taint='{.spec.taints[?(@.key=="nodemaintenance.zjp2000.github.io/drain")].effect}'
 effect=$(kubectl get node "$worker" -o "jsonpath=$taint")
 test "$effect" = NoSchedule
-kubectl -n "$ns" get "lease/node-$worker" >/dev/null
+kubectl -n node-coordination get "lease/node-$worker" >/dev/null
 expect_rejected 'already exists' kubectl create --dry-run=server -f <(maintenance_manifest duplicate)
 expect_rejected "updating spec.NodeName isn't allowed" kubectl patch "$resource" --dry-run=server \
     --type=merge -p "{\"spec\":{\"nodeName\":\"$cluster-worker2\"}}"

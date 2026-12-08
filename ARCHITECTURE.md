@@ -9,7 +9,7 @@
 [校验 webhook](internal/webhook/v1beta1/nodemaintenance_webhook.go) 只处理创建和更新：
 
 - 创建时，目标节点必须存在，且不能已有针对该节点的 `NodeMaintenance`。
-- 对控制平面节点，OpenShift 集群会检查维护是否会破坏 etcd 法定人数。非 OpenShift 集群只有在 `openshift-etcd` 命名空间存在 `etcd-guard-pdb` 或 `etcd-quorum-guard` 时才启用此检查。
+- 控制平面节点和 worker 使用相同的准入规则；webhook 不检查 etcd quorum。
 - 更新时，禁止修改 `spec.nodeName`。删除不经过 webhook，由控制器通过 finalizer 完成清理。
 
 ## 维护流程
@@ -38,6 +38,6 @@
 
 ## 运行与部署
 
-[启动入口](cmd/main.go) 初始化节点维护 Lease 客户端，并注册控制器、校验 webhook 和健康检查。节点维护 Lease 的命名空间由 `LEASE_NAMESPACE` 指定；[默认部署](config/default/kustomization.yaml) 将其设为控制器所在的 `kube-node-maintenance-system`。该 Lease 与控制器选主使用的 Lease 不同。
+[启动入口](cmd/main.go) 初始化节点维护 Lease 客户端，并注册控制器、校验 webhook 和健康检查。节点维护 Lease 默认位于 [`pkg/lease`](pkg/lease/manager.go) 定义的 `node-coordination` 命名空间；可用 `LEASE_NAMESPACE` 覆盖。该 Lease 与控制器选主使用的 Lease 不同。
 
 默认部署启用选主，用 cert-manager 提供 webhook 证书，并在 `:8443` 提供需要 Kubernetes 认证和授权的 HTTPS 指标端点。直接运行二进制时，选主和指标端点默认关闭。

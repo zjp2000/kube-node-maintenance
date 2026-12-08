@@ -23,8 +23,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/medik8s/common/pkg/lease"
-
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
+	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 	"github.com/zjp2000/kube-node-maintenance/pkg/utils"
 )
 
@@ -84,7 +83,6 @@ func (r *NodeMaintenanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 //+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create
 //+kubebuilder:rbac:groups="apps",resources=deployments;daemonsets;replicasets;statefulsets,verbs=get;list;watch
 //+kubebuilder:rbac:groups="coordination.k8s.io",resources=leases,verbs=get;list;update;patch;watch;create;delete
-//+kubebuilder:rbac:groups="policy",resources=poddisruptionbudgets,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=events,verbs=create;patch;update
 
 // Reconcile brings the node into maintenance while its request exists and

@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/medik8s/common/pkg/lease"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -38,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	nodemaintenancev1beta1 "github.com/zjp2000/kube-node-maintenance/api/v1beta1"
+	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 	//+kubebuilder:scaffold:imports
 )
 
@@ -56,6 +56,7 @@ var (
 )
 
 func TestControllers(t *testing.T) {
+	t.Setenv(lease.NSEnvVar, "")
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Controllers Suite")
 }

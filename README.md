@@ -34,11 +34,13 @@ kind load docker-image --name <测试集群名> kube-node-maintenance:dev
 make deploy IMG=kube-node-maintenance:dev
 ```
 
-部署时通过 `LEASE_NAMESPACE` 将节点维护 Lease 放在 operator 自己的命名空间（默认 `kube-node-maintenance-system`）。本地运行也可用 `LEASE_NAMESPACE=kube-node-maintenance-system make run` 指定。
+节点维护 Lease 使用 [`pkg/lease`](pkg/lease/manager.go) 中的默认命名空间 `node-coordination`。默认部署不设置 `LEASE_NAMESPACE`；手动运行时仍可用该变量覆盖。若旧版使用其他命名空间，升级前先结束进行中的维护，并确认共享这些 Lease 的组件使用同一个命名空间。旧 Lease 不会自动迁移。
 
 ## 开始与结束节点维护
 
 在 [示例清单](config/samples/nodemaintenance_v1beta1_nodemaintenance.yaml) 中，将必填的 `spec.nodeName` 改为测试 worker 的名字；`spec.reason` 可选，用于记录维护原因。
+
+控制平面节点也可申请维护，但 webhook 不检查 etcd quorum。下线控制平面节点前，请自行确认剩余 etcd 成员仍能组成多数派。
 
 ```sh
 kubectl apply -k config/samples

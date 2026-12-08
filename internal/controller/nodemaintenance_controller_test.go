@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/medik8s/common/pkg/lease"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -19,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
+	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 	utils "github.com/zjp2000/kube-node-maintenance/pkg/utils"
 )
 
@@ -189,6 +189,7 @@ var _ = Describe("Node Maintenance", func() {
 				nodeKey, nmKey := client.ObjectKeyFromObject(node), client.ObjectKeyFromObject(nm)
 				leaseBefore, err := r.LeaseManager.GetLease(ctx, node)
 				Expect(err).NotTo(HaveOccurred())
+				Expect(leaseBefore.Namespace).To(Equal("node-coordination"))
 				req := ctrl.Request{NamespacedName: nmKey}
 				result, err := r.Reconcile(ctx, req)
 				Expect(err).NotTo(HaveOccurred())
