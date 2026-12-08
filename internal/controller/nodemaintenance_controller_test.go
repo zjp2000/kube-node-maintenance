@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"time"
 
-	commonLabels "github.com/medik8s/common/pkg/labels"
 	"github.com/medik8s/common/pkg/lease"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -27,8 +26,6 @@ const (
 	taintedNodeName = "node01"
 	invalidNodeName = "non-existing"
 	dummyTaintKey   = "dummy-key"
-	dummyLabelKey   = "dummyLabel"
-	dummyLabelValue = "true"
 	testNamespace   = "test-namespace"
 
 	defaultTimeout  = 2 * time.Second
@@ -96,33 +93,6 @@ var _ = Describe("Node Maintenance", func() {
 			})
 		})
 
-		Context("Testing exclude remediation label", func() {
-			BeforeEach(func() {
-				Expect(k8sClient.Create(ctx, nodeOne)).To(Succeed())
-				DeferCleanup(k8sClient.Delete, ctx, nodeOne)
-			})
-			When("Adding and removing exclude remediation label", func() {
-				It("should keep the dummy label", func() {
-					node := &corev1.Node{}
-					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, node)).To(Succeed())
-					Expect(len(node.Labels)).To(Equal(1))
-					By("Adding exclude remediation label")
-					Expect(r.syncLabel(ctx, node, true)).To(Succeed())
-					labeledNode := &corev1.Node{}
-					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, labeledNode)).To(Succeed())
-					Expect(isLabelExist(labeledNode, commonLabels.ExcludeFromRemediation)).To(BeTrue())
-					Expect(len(labeledNode.Labels)).To(Equal(2))
-					By("Removing exclude remediation label")
-					Expect(r.syncLabel(ctx, labeledNode, false)).To(Succeed())
-					unlabeledNode := &corev1.Node{}
-					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, unlabeledNode)).To(Succeed())
-					Expect(isLabelExist(unlabeledNode, commonLabels.ExcludeFromRemediation)).To(BeFalse())
-					By("Finding dummy label")
-					Expect(isLabelExist(unlabeledNode, dummyLabelKey)).To(BeTrue())
-					Expect(len(unlabeledNode.Labels)).To(Equal(1))
-				})
-			})
-		})
 		Context("Testing Taints", func() {
 			BeforeEach(func() {
 				Expect(k8sClient.Create(ctx, nodeOne)).To(Succeed())
@@ -212,9 +182,9 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(isTaintExist(node, drainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
 				Expect(isTaintExist(node, nodeUnschedulableTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
 
-				By("Check add/remove Exclude remediation label")
-				// Label added on CR creation
-				Expect(node.Labels[commonLabels.ExcludeFromRemediation]).To(Equal("true"))
+				const remediationLabel = "remediation.medik8s.io/exclude-from-remediation"
+				Expect(node.Labels).NotTo(HaveKey(remediationLabel))
+
 				By("Reconciling the completed maintenance without rewriting healthy resources")
 				nodeKey, nmKey := client.ObjectKeyFromObject(node), client.ObjectKeyFromObject(nm)
 				leaseBefore, err := r.LeaseManager.GetLease(ctx, node)
@@ -240,7 +210,7 @@ var _ = Describe("Node Maintenance", func() {
 				DeferCleanup(cleanupPod, ctx, latePod)
 				currentNode.Spec.Unschedulable = false
 				currentNode.Spec.Taints = nil
-				delete(currentNode.Labels, commonLabels.ExcludeFromRemediation)
+				currentNode.Labels = map[string]string{remediationLabel: "true"}
 				Expect(k8sClient.Update(ctx, currentNode)).To(Succeed())
 				currentLease.Spec.RenewTime = ptr.To(metav1.NewMicroTime(time.Now().Add(-3 * LeaseDuration / 4)))
 				Expect(k8sClient.Update(ctx, currentLease)).To(Succeed())
@@ -256,7 +226,6 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
 				Expect(currentNode.Spec.Unschedulable).To(BeTrue())
 				Expect(isTaintExist(currentNode, drainTaint.Key, drainTaint.Effect)).To(BeTrue())
-				Expect(currentNode.Labels[commonLabels.ExcludeFromRemediation]).To(Equal("true"))
 				renewedLease, err := r.LeaseManager.GetLease(ctx, node)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(renewedLease.Spec.RenewTime.After(currentLease.Spec.RenewTime.Time)).To(BeTrue())
@@ -269,7 +238,7 @@ var _ = Describe("Node Maintenance", func() {
 					g.Expect(currentNode.Spec.Unschedulable).To(BeFalse())
 					g.Expect(currentNode.Spec.Taints).NotTo(ContainElement(nodeUnschedulableTaint))
 					g.Expect(isTaintExist(currentNode, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
-					g.Expect(currentNode.Labels).NotTo(HaveKey(commonLabels.ExcludeFromRemediation))
+					g.Expect(currentNode.Labels).To(HaveKeyWithValue(remediationLabel, "true"))
 					_, err := r.LeaseManager.GetLease(ctx, node)
 					g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 				}, defaultTimeout, defaultInterval).Should(Succeed())
@@ -557,11 +526,6 @@ var _ = Describe("Node Maintenance", func() {
 	})
 })
 
-// isLabelExist checks whether a node label has the value true
-func isLabelExist(node *corev1.Node, label string) bool {
-	return node.Labels[label] == "true"
-}
-
 // isTaintExist checks whether a node has a specific taint
 func isTaintExist(node *corev1.Node, key string, effect corev1.TaintEffect) bool {
 	checkTaint := corev1.Taint{
@@ -580,8 +544,7 @@ func isTaintExist(node *corev1.Node, key string, effect corev1.TaintEffect) bool
 func getNode(nodeName string) *corev1.Node {
 	return &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   nodeName,
-			Labels: map[string]string{dummyLabelKey: dummyLabelValue},
+			Name: nodeName,
 		},
 		Spec: corev1.NodeSpec{
 			Taints: []corev1.Taint{{

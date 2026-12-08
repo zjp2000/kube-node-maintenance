@@ -18,11 +18,11 @@
 
 1. 确保 `foregroundDeleteNodeMaintenance` finalizer 存在。首次将状态初始化为 `Running`，记录节点上的 Pod 总数和初始待驱逐 Pod 数。
 2. 确保持有 `node-<节点名>` Lease，持有者为 `node-maintenance`，有效期为 1 小时。自己的 Lease 剩余有效期超过半小时则不写入，否则尝试申请或续期。未取得 Lease 时不执行本次排空；计入的 Lease 错误超过 3 次后，控制器清理维护状态并标记为 `Failed`。若其他持有者占用 Lease 且排空进度仍为 0，则不增加错误计数。
-3. 取得 Lease 后、第一次修改节点前，将节点的 `spec.unschedulable` 记录为 `status.originalScheduling`。快照持久化后才确保 `remediation.medik8s.io/exclude-from-remediation=true` 标签、`node.kubernetes.io/unschedulable` 和 `nodemaintenance.zjp2000.github.io/drain` 两个 `NoSchedule` [污点](internal/controller/taint.go) 均已设置，且节点不可调度。
+3. 取得 Lease 后、第一次修改节点前，将节点的 `spec.unschedulable` 记录为 `status.originalScheduling`。快照持久化后才确保 `node.kubernetes.io/unschedulable` 和 `nodemaintenance.zjp2000.github.io/drain` 两个 `NoSchedule` [污点](internal/controller/taint.go) 均已设置，且节点不可调度。
 4. 使用 `kubectl drain` 的同一套库驱逐剩余可驱逐 Pod。跳过 DaemonSet 管理的 Pod，允许驱逐没有控制器管理或使用 `emptyDir` 的 Pod；终止宽限期沿用 Pod 配置，每次排空最多等待 30 秒。若受 PodDisruptionBudget（PDB）限制等原因未完成，记录错误并安排 5 秒后重试。
 5. 首次排空完成后，标记为 `Succeeded`，进度设为 100%，清空待驱逐列表。此后每分钟复查 Lease 和节点维护状态，修复偏差，并驱逐后来绑定到节点的可驱逐 Pod。如果再次排空遇到阻塞，更新待驱逐列表和错误信息，安排 5 秒后重试。Status 有变化才写入。
 
-删除 `NodeMaintenance` 时不再排空。控制器还原维护前的调度状态、清除维护污点和标签、释放自己的 Lease，全部清理完才移除 finalizer。原本已 cordon 的节点保留 `node.kubernetes.io/unschedulable` 污点；没有快照时不改 `spec.unschedulable` 或该污点。若节点已不存在，仍按节点名尝试释放 Lease；不删除其他持有者的 Lease。
+删除 `NodeMaintenance` 时不再排空。控制器还原维护前的调度状态、清除维护污点、释放自己的 Lease，全部清理完才移除 finalizer。原本已 cordon 的节点保留 `node.kubernetes.io/unschedulable` 污点；没有快照时不改 `spec.unschedulable` 或该污点。若节点已不存在，仍按节点名尝试释放 Lease；不删除其他持有者的 Lease。
 
 ### 状态字段
 

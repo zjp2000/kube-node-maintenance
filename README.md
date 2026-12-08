@@ -54,6 +54,6 @@ kubectl delete nm nodemaintenance-sample
 kubectl get nodes
 ```
 
-升级控制器前先更新 CRD（`make install`）。旧版创建且已开始维护的请求可能没有调度快照。删除这类请求不会自动 uncordon，需要人工确认是否恢复调度。
+升级控制器前先更新 CRD（`make install`）。如果旧版会给节点打 `remediation.medik8s.io/exclude-from-remediation=true` 标签，先用旧版结束现有维护；新版不再添加或清理该标签。旧版创建且已开始维护的请求可能没有调度快照，删除这类请求不会自动 uncordon，需要人工确认是否恢复调度。
 
 如需卸载控制器，先确认所有维护请求都已删除且节点调度状态符合预期，再执行 `make undeploy`。

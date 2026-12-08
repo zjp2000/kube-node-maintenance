@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"time"
 
-	commonLabels "github.com/medik8s/common/pkg/labels"
 	"github.com/medik8s/common/pkg/lease"
 
 	corev1 "k8s.io/api/core/v1"
@@ -195,9 +194,6 @@ func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm
 		nm.Status.DeepCopyInto(before)
 	}
 
-	if err := r.syncLabel(ctx, node, true); err != nil {
-		return ctrl.Result{}, err
-	}
 	if err := r.syncTaints(ctx, node, true, nodeUnschedulableTaint, drainTaint); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -309,22 +305,6 @@ func (r *NodeMaintenanceReconciler) syncLease(ctx context.Context, node *corev1.
 	return r.LeaseManager.RequestLease(ctx, node, LeaseDuration)
 }
 
-func (r *NodeMaintenanceReconciler) syncLabel(ctx context.Context, node *corev1.Node, want bool) error {
-	if (node.Labels[commonLabels.ExcludeFromRemediation] == "true") == want {
-		return nil
-	}
-	patch := client.MergeFromWithOptions(node.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	if want {
-		if node.Labels == nil {
-			node.Labels = make(map[string]string)
-		}
-		node.Labels[commonLabels.ExcludeFromRemediation] = "true"
-	} else {
-		delete(node.Labels, commonLabels.ExcludeFromRemediation)
-	}
-	return r.Patch(ctx, node, patch)
-}
-
 func (r *NodeMaintenanceReconciler) syncCordon(ctx context.Context, node *corev1.Node, want bool) error {
 	if node.Spec.Unschedulable == want {
 		return nil
@@ -357,9 +337,6 @@ func (r *NodeMaintenanceReconciler) clearMaintenance(ctx context.Context, node *
 			taints = append(taints, nodeUnschedulableTaint)
 		}
 		if err := r.syncTaints(ctx, node, false, taints...); err != nil {
-			return err
-		}
-		if err := r.syncLabel(ctx, node, false); err != nil {
 			return err
 		}
 	}
