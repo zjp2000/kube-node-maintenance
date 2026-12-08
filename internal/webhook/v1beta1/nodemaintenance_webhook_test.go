@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nodemaintenancev1beta1 "github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 )
@@ -40,12 +41,11 @@ var _ = Describe("NodeMaintenance Validation", func() {
 			var nmExisting *nodemaintenancev1beta1.NodeMaintenance
 
 			BeforeEach(func() {
-				// add a node and node maintenance CR to fake client
 				node = getTestNode(existingNodeName, false)
-				Expect(k8sClient.Create(context.Background(), node)).To(Succeed())
+				createAndObserve(node)
 
 				nmExisting = getTestNMO(existingNodeName)
-				Expect(k8sClient.Create(context.Background(), nmExisting)).To(Succeed())
+				createAndObserve(nmExisting)
 			})
 
 			AfterEach(func() {
@@ -67,11 +67,11 @@ var _ = Describe("NodeMaintenance Validation", func() {
 		})
 
 		It("allows maintenance for a control-plane node", func() {
-			node := getTestNode(existingNodeName, true)
-			Expect(k8sClient.Create(context.Background(), node)).To(Succeed())
+			node := getTestNode("control-plane", true)
+			createAndObserve(node)
 			DeferCleanup(k8sClient.Delete, context.Background(), node)
 
-			nm := getTestNMO(existingNodeName)
+			nm := getTestNMO(node.Name)
 			Expect(k8sClient.Create(context.Background(), nm)).To(Succeed())
 			DeferCleanup(k8sClient.Delete, context.Background(), nm)
 		})
@@ -84,8 +84,8 @@ var _ = Describe("NodeMaintenance Validation", func() {
 			var node *corev1.Node
 
 			BeforeEach(func() {
-				node = getTestNode(existingNodeName, false)
-				Expect(k8sClient.Create(context.Background(), node)).To(Succeed())
+				node = getTestNode("node-for-update", false)
+				createAndObserve(node)
 			})
 
 			AfterEach(func() {
@@ -93,7 +93,7 @@ var _ = Describe("NodeMaintenance Validation", func() {
 			})
 
 			It("should be rejected", func() {
-				nm := getTestNMO(existingNodeName)
+				nm := getTestNMO(node.Name)
 				Expect(k8sClient.Create(context.Background(), nm)).To(Succeed())
 				DeferCleanup(k8sClient.Delete, context.Background(), nm)
 				nm.Spec.NodeName = "new-node-name"
@@ -105,6 +105,16 @@ var _ = Describe("NodeMaintenance Validation", func() {
 		})
 	})
 })
+
+// The admission handler reads from the manager's informer cache.
+func createAndObserve(obj client.Object) {
+	Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+	Eventually(func(g Gomega) {
+		cached := obj.DeepCopyObject().(client.Object)
+		g.Expect(webhookCache.Get(ctx, client.ObjectKeyFromObject(obj), cached)).To(Succeed())
+		g.Expect(cached.GetUID()).To(Equal(obj.GetUID()))
+	}).Should(Succeed())
+}
 
 func getTestNMO(nodeName string) *nodemaintenancev1beta1.NodeMaintenance {
 	return &nodemaintenancev1beta1.NodeMaintenance{

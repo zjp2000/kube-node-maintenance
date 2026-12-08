@@ -98,7 +98,7 @@ type NodeMaintenanceStatus struct {
 	TotalPods int `json:"totalpods,omitempty"`
 	// EvictionPods is the total number of pods up for eviction from the start
 	EvictionPods int `json:"evictionPods,omitempty"`
-	// Consecutive number of errors upon obtaining a lease
+	// Deprecated: retained for compatibility; no longer used to track Lease failures.
 	ErrorOnLeaseCount int `json:"errorOnLeaseCount,omitempty"`
 }
 

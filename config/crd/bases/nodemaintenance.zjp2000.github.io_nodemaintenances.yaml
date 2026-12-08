@@ -57,7 +57,8 @@ spec:
                 description: Percentage completion of draining the node
                 type: integer
               errorOnLeaseCount:
-                description: Consecutive number of errors upon obtaining a lease
+                description: 'Deprecated: retained for compatibility; no longer used
+                  to track Lease failures.'
                 type: integer
               evictionPods:
                 description: EvictionPods is the total number of pods up for eviction

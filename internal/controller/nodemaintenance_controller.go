@@ -35,7 +35,6 @@ import (
 	"k8s.io/klog"
 	"k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/drain"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -46,14 +45,9 @@ import (
 )
 
 const (
-	maxAllowedErrorToUpdateOwnedLease = 3
-	waitDurationOnDrainError          = 5 * time.Second
-	maintenanceCheckInterval          = time.Minute
-
-	//lease consts
-	LeaseHolderIdentity = "node-maintenance"
-	LeaseDuration       = 3600 * time.Second
-	DrainerTimeout      = 30 * time.Second
+	waitDurationOnDrainError = 5 * time.Second
+	maintenanceCheckInterval = time.Minute
+	DrainerTimeout           = 30 * time.Second
 )
 
 // NodeMaintenanceReconciler reconciles a NodeMaintenance object
@@ -93,32 +87,13 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if !nm.DeletionTimestamp.IsZero() {
+	deleting := !nm.DeletionTimestamp.IsZero()
+	if deleting {
 		if !controllerutil.ContainsFinalizer(nm, v1beta1.NodeMaintenanceFinalizer) {
 			return ctrl.Result{}, nil
 		}
-		drainer, err := createDrainer(ctx, r.MgrConfig)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		node, err := drainer.Client.CoreV1().Nodes().Get(ctx, nm.Spec.NodeName, metav1.GetOptions{})
-		if apiErrors.IsNotFound(err) {
-			// The node is gone but its Lease can still exist.
-			node = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nm.Spec.NodeName}}
-		} else if err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.clearMaintenance(ctx, node, nm.Status.OriginalScheduling); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, r.syncFinalizer(ctx, nm, false)
-	}
-
-	if err := r.syncFinalizer(ctx, nm, true); err != nil {
+	} else if err := r.syncFinalizer(ctx, nm, true); err != nil {
 		return ctrl.Result{}, err
-	}
-	if nm.Status.Phase == v1beta1.MaintenanceFailed && nm.Status.ErrorOnLeaseCount > maxAllowedErrorToUpdateOwnedLease {
-		return ctrl.Result{}, nil
 	}
 
 	drainer, err := createDrainer(ctx, r.MgrConfig)
@@ -126,59 +101,96 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	before := nm.Status.DeepCopy()
-	if err := initMaintenanceStatus(ctx, nm, drainer); err != nil {
-		nm.Status.LastError = err.Error()
-		return ctrl.Result{}, errors.Join(err, r.syncStatus(ctx, nm, before))
-	}
-	// Report the initial inventory before drain, which can block for DrainerTimeout.
-	if err := r.syncStatus(ctx, nm, before); err != nil {
-		return ctrl.Result{}, err
+	if !deleting {
+		if err := initMaintenanceStatus(ctx, nm, drainer); err != nil {
+			return ctrl.Result{}, r.finishStatus(ctx, nm, before, err)
+		}
+		// Report the initial inventory before drain, which can block for DrainerTimeout.
+		if err := r.syncStatus(ctx, nm, before); err != nil {
+			return ctrl.Result{}, err
+		}
+		nm.Status.DeepCopyInto(before)
 	}
 
-	before = nm.Status.DeepCopy()
-	result, err := r.reconcileMaintenance(ctx, nm, drainer, before)
+	nodes := drainer.Client.CoreV1().Nodes()
+	node, err := nodes.Get(ctx, nm.Spec.NodeName, metav1.GetOptions{})
+	if apiErrors.IsNotFound(err) && deleting {
+		// No node to protect, but its Lease can still exist.
+		node = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nm.Spec.NodeName}}
+		return ctrl.Result{}, r.finishDeletion(ctx, nm, node)
+	}
+	if err != nil {
+		return ctrl.Result{}, r.finishStatus(ctx, nm, before, recordNodeError(nm, err))
+	}
+
+	if err := r.acquireLease(ctx, node); err != nil {
+		if leaseAlreadyHeld(err) {
+			return ctrl.Result{RequeueAfter: LeaseAcquireRetryInterval}, nil
+		}
+		return ctrl.Result{}, r.finishStatus(ctx, nm, before, fmt.Errorf("acquire lease: %w", err))
+	}
+
+	result, err := r.runWithLeaseRenewal(ctx, node, func(workCtx context.Context) (ctrl.Result, error) {
+		latest, err := nodes.Get(workCtx, node.Name, metav1.GetOptions{})
+		if err != nil {
+			if deleting && apiErrors.IsNotFound(err) {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, recordNodeError(nm, err)
+		}
+		if latest.UID != node.UID {
+			return ctrl.Result{}, fmt.Errorf("node %q was replaced while acquiring its lease", node.Name)
+		}
+		if deleting {
+			return ctrl.Result{}, r.clearNodeMaintenance(workCtx, latest, nm.Status.OriginalScheduling)
+		}
+		drainer.Ctx = workCtx
+		drainer.Client = drainClient{Interface: drainer.Client, ctx: workCtx}
+		nm.Status.ErrorOnLeaseCount = 0
+		return r.reconcileMaintenance(workCtx, nm, latest, drainer, before)
+	})
+	if err := r.finishStatus(ctx, nm, before, err); err != nil {
+		return ctrl.Result{}, err
+	}
+	if deleting {
+		return ctrl.Result{}, r.finishDeletion(ctx, nm, node)
+	}
+	return result, nil
+}
+
+func recordNodeError(nm *v1beta1.NodeMaintenance, err error) error {
+	if apiErrors.IsNotFound(err) {
+		nm.Status.Phase = v1beta1.MaintenanceFailed
+		nm.Status.LastError = err.Error()
+		return nil
+	}
+	return err
+}
+
+func (r *NodeMaintenanceReconciler) finishStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, before *v1beta1.NodeMaintenanceStatus, err error) error {
+	if ctx.Err() != nil {
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
 	if err != nil {
 		nm.Status.LastError = err.Error()
 	}
 	if statusErr := r.syncStatus(ctx, nm, before); statusErr != nil {
-		return ctrl.Result{}, errors.Join(err, statusErr)
+		return errors.Join(err, statusErr)
 	}
-	return result, err
+	return err
 }
 
-func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm *v1beta1.NodeMaintenance, drainer *drain.Helper, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, error) {
-	node, err := drainer.Client.CoreV1().Nodes().Get(ctx, nm.Spec.NodeName, metav1.GetOptions{})
-	if apiErrors.IsNotFound(err) {
-		nm.Status.Phase = v1beta1.MaintenanceFailed
-		nm.Status.LastError = err.Error()
-		return ctrl.Result{}, nil
+func (r *NodeMaintenanceReconciler) finishDeletion(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node) error {
+	if err := r.releaseLease(ctx, node); err != nil {
+		return err
 	}
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	return r.syncFinalizer(ctx, nm, false)
+}
 
-	if nm.Status.ErrorOnLeaseCount > maxAllowedErrorToUpdateOwnedLease {
-		if err := r.clearMaintenance(ctx, node, nm.Status.OriginalScheduling); err != nil {
-			return ctrl.Result{}, fmt.Errorf("clean up after losing lease: %w", err)
-		}
-		nm.Status.Phase = v1beta1.MaintenanceFailed
-		nm.Status.LastError = fmt.Sprintf("maintenance failed: lease could not be extended after %d attempts", nm.Status.ErrorOnLeaseCount)
-		return ctrl.Result{}, nil
-	}
-
-	if err := r.syncLease(ctx, node, true); err != nil {
-		var alreadyHeld lease.AlreadyHeldError
-		if errors.As(err, &alreadyHeld) {
-			if nm.Status.DrainProgress == 0 {
-				return ctrl.Result{}, fmt.Errorf("failed to obtain a lease that is not owned by us: %w", err)
-			}
-			err = fmt.Errorf("failed to extend a lease that used to be owned by us: %w", err)
-		}
-		nm.Status.ErrorOnLeaseCount++
-		return ctrl.Result{}, err
-	}
-	nm.Status.ErrorOnLeaseCount = 0
-
+func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, drainer *drain.Helper, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, error) {
 	if nm.Status.OriginalScheduling == v1beta1.SchedulingPending {
 		nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
 		if node.Spec.Unschedulable {
@@ -279,30 +291,6 @@ func (r *NodeMaintenanceReconciler) syncFinalizer(ctx context.Context, nm *v1bet
 	return nil
 }
 
-func (r *NodeMaintenanceReconciler) syncLease(ctx context.Context, node *corev1.Node, want bool) error {
-	current, err := r.LeaseManager.GetLease(ctx, node)
-	if err != nil && !apiErrors.IsNotFound(err) {
-		return err
-	}
-	owned := current != nil && ptr.Deref(current.Spec.HolderIdentity, "") == LeaseHolderIdentity
-	if !want {
-		if !owned {
-			return nil
-		}
-		// Don't delete a Lease that was taken over after we read it.
-		return client.IgnoreNotFound(r.Delete(ctx, current, client.Preconditions{
-			UID: &current.UID, ResourceVersion: &current.ResourceVersion,
-		}))
-	}
-	if owned && current.Spec.RenewTime != nil && !current.Spec.RenewTime.After(time.Now()) {
-		expires := current.Spec.RenewTime.Add(time.Duration(ptr.Deref(current.Spec.LeaseDurationSeconds, 0)) * time.Second)
-		if time.Until(expires) > LeaseDuration/2 {
-			return nil
-		}
-	}
-	return r.LeaseManager.RequestLease(ctx, node, LeaseDuration)
-}
-
 func (r *NodeMaintenanceReconciler) syncCordon(ctx context.Context, node *corev1.Node, want bool) error {
 	if node.Spec.Unschedulable == want {
 		return nil
@@ -318,27 +306,22 @@ func (r *NodeMaintenanceReconciler) syncCordon(ctx context.Context, node *corev1
 	return nil
 }
 
-// clearMaintenance restores scheduling only when the original state is known.
-func (r *NodeMaintenanceReconciler) clearMaintenance(ctx context.Context, node *corev1.Node, original v1beta1.SchedulingState) error {
-	if node.UID != "" {
-		taints := []corev1.Taint{drainTaint}
-		switch original {
-		case v1beta1.SchedulingCordoned:
-			if err := r.syncCordon(ctx, node, true); err != nil {
-				return err
-			}
-		case v1beta1.SchedulingUncordoned:
-			// Uncordon first so the node controller doesn't re-add the unschedulable taint.
-			if err := r.syncCordon(ctx, node, false); err != nil {
-				return err
-			}
-			taints = append(taints, nodeUnschedulableTaint)
-		}
-		if err := r.syncTaints(ctx, node, false, taints...); err != nil {
+// clearNodeMaintenance restores scheduling only when the original state is known.
+func (r *NodeMaintenanceReconciler) clearNodeMaintenance(ctx context.Context, node *corev1.Node, original v1beta1.SchedulingState) error {
+	taints := []corev1.Taint{drainTaint}
+	switch original {
+	case v1beta1.SchedulingCordoned:
+		if err := r.syncCordon(ctx, node, true); err != nil {
 			return err
 		}
+	case v1beta1.SchedulingUncordoned:
+		// Uncordon first so the node controller doesn't re-add the unschedulable taint.
+		if err := r.syncCordon(ctx, node, false); err != nil {
+			return err
+		}
+		taints = append(taints, nodeUnschedulableTaint)
 	}
-	return r.syncLease(ctx, node, false)
+	return r.syncTaints(ctx, node, false, taints...)
 }
 
 func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, drainer *drain.Helper) error {
@@ -388,6 +371,9 @@ func reconcileDrain(nm *v1beta1.NodeMaintenance, drainer *drain.Helper) error {
 }
 
 func (r *NodeMaintenanceReconciler) syncStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, before *v1beta1.NodeMaintenanceStatus) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if equality.Semantic.DeepEqual(*before, nm.Status) {
 		return nil
 	}

@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	nodemaintenancev1beta1 "github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
@@ -82,7 +83,10 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	//+kubebuilder:scaffold:scheme
-	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme.Scheme})
+	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:  scheme.Scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+	})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sManager).NotTo(BeNil())
 
@@ -98,7 +102,7 @@ var _ = BeforeSuite(func() {
 		Client:       k8sClient,
 		Scheme:       scheme.Scheme,
 		MgrConfig:    cfg,
-		LeaseManager: &mockLeaseManager{Manager: leaseManager},
+		LeaseManager: leaseManager,
 		Recorder:     fakeRecorder,
 	}
 	ctx, cancel = context.WithCancel(ctrl.SetupSignalHandler())
@@ -111,7 +115,7 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	go func() {
-		// https://github.com/kubernetes-sigs/controller-runtime/issues/1571
+		defer GinkgoRecover()
 		Expect(k8sManager.Start(ctx)).To(Succeed())
 	}()
 })
