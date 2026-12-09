@@ -32,23 +32,18 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/klog"
-	"k8s.io/kubectl/pkg/cmd/util"
-	"k8s.io/kubectl/pkg/drain"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 	"github.com/zjp2000/kube-node-maintenance/pkg/utils"
 )
 
-const (
-	waitDurationOnDrainError = 5 * time.Second
-	maintenanceCheckInterval = time.Minute
-	DrainerTimeout           = 30 * time.Second
-)
+const maintenanceCheckInterval = time.Minute
 
 // NodeMaintenanceReconciler reconciles a NodeMaintenance object
 type NodeMaintenanceReconciler struct {
@@ -63,7 +58,17 @@ type NodeMaintenanceReconciler struct {
 func (r *NodeMaintenanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1beta1.NodeMaintenance{}).
+		WithEventFilter(predicate.Funcs{UpdateFunc: maintenanceUpdateRequiresReconcile}).
 		Complete(r)
+}
+
+func maintenanceUpdateRequiresReconcile(e event.UpdateEvent) bool {
+	old, current := e.ObjectOld, e.ObjectNew
+	// Don't let status writes or adding our own finalizer bypass the scheduled batch retry.
+	return old.GetGeneration() != current.GetGeneration() ||
+		!old.GetDeletionTimestamp().Equal(current.GetDeletionTimestamp()) ||
+		(controllerutil.ContainsFinalizer(old, v1beta1.NodeMaintenanceFinalizer) &&
+			!controllerutil.ContainsFinalizer(current, v1beta1.NodeMaintenanceFinalizer))
 }
 
 //+kubebuilder:rbac:groups=nodemaintenance.zjp2000.github.io,resources=nodemaintenances,verbs=get;list;watch;create;update;patch;delete
@@ -96,23 +101,27 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	drainer, err := createDrainer(ctx, r.MgrConfig)
+	manager, err := createDrainer(r.MgrConfig)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	before := nm.Status.DeepCopy()
 	if !deleting {
-		if err := initMaintenanceStatus(ctx, nm, drainer); err != nil {
-			return ctrl.Result{}, r.finishStatus(ctx, nm, before, err)
+		if err := initMaintenanceStatus(ctx, nm, manager); err != nil {
+			nm.Status.LastError = err.Error()
+			if err := r.finishStatus(ctx, nm, before, nil); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: DrainErrorRequeueInterval}, nil
 		}
-		// Report the initial inventory before drain, which can block for DrainerTimeout.
+		// Report the initial inventory before the first batch can block.
 		if err := r.syncStatus(ctx, nm, before); err != nil {
 			return ctrl.Result{}, err
 		}
 		nm.Status.DeepCopyInto(before)
 	}
 
-	nodes := drainer.Client.CoreV1().Nodes()
+	nodes := manager.client.CoreV1().Nodes()
 	node, err := nodes.Get(ctx, nm.Spec.NodeName, metav1.GetOptions{})
 	if apiErrors.IsNotFound(err) && deleting {
 		// No node to protect, but its Lease can still exist.
@@ -144,9 +153,7 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if deleting {
 			return ctrl.Result{}, r.clearNodeMaintenance(workCtx, latest, nm.Status.OriginalScheduling)
 		}
-		drainer.Ctx = workCtx
-		drainer.Client = drainClient{Interface: drainer.Client, ctx: workCtx}
-		return r.reconcileMaintenance(workCtx, nm, latest, drainer, before)
+		return r.reconcileMaintenance(workCtx, nm, latest, manager, before)
 	})
 	if err := r.finishStatus(ctx, nm, before, err); err != nil {
 		return ctrl.Result{}, err
@@ -189,7 +196,7 @@ func (r *NodeMaintenanceReconciler) finishDeletion(ctx context.Context, nm *v1be
 	return r.syncFinalizer(ctx, nm, false)
 }
 
-func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, drainer *drain.Helper, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, error) {
+func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, manager *DrainManager, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, error) {
 	if nm.Status.OriginalScheduling == v1beta1.SchedulingPending {
 		nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
 		if node.Spec.Unschedulable {
@@ -209,66 +216,19 @@ func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm
 	if err := r.syncCordon(ctx, node, true); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := reconcileDrain(nm, drainer); err != nil {
-		nm.Status.LastError = err.Error()
-		return ctrl.Result{RequeueAfter: waitDurationOnDrainError}, nil
-	}
-	return ctrl.Result{RequeueAfter: maintenanceCheckInterval}, nil
+	return reconcileDrain(ctx, nm, manager)
 }
 
-// createDrainer creates a drain.Helper struct for external cordon and drain API
-func createDrainer(ctx context.Context, mgrConfig *rest.Config) (*drain.Helper, error) {
-	drainer := &drain.Helper{}
-
-	//Continue even if there are pods not managed by a ReplicationController, ReplicaSet, Job, DaemonSet or StatefulSet.
-	//This is required because VirtualMachineInstance pods are not owned by a ReplicaSet or DaemonSet controller.
-	//This means that the drain operation can’t guarantee that the pods being terminated on the target node will get
-	//re-scheduled replacements placed else where in the cluster after the pods are evicted.
-	//medik8s has its own controllers which manage the underlying VirtualMachineInstance pods.
-	//Each controller behaves differently to a VirtualMachineInstance being evicted.
-	drainer.Force = true
-
-	//Continue even if there are pods using emptyDir (local data that will be deleted when the node is drained).
-	//This is necessary for removing any pod that utilizes an emptyDir volume.
-	//The VirtualMachineInstance Pod does use emptryDir volumes,
-	//however the data in those volumes are ephemeral which means it is safe to delete after termination.
-	drainer.DeleteEmptyDirData = true
-
-	//Ignore DaemonSet-managed pods.
-	//This is required because every node running a VirtualMachineInstance will also be running our helper DaemonSet called virt-handler.
-	//This flag indicates that it is safe to proceed with the eviction and to just ignore DaemonSets.
-	drainer.IgnoreAllDaemonSets = true
-
-	//Period of time in seconds given to each pod to terminate gracefully. If negative, the default value specified in the pod will be used.
-	drainer.GracePeriodSeconds = -1
-
-	// TODO - add logical value or attach from the maintenance CR
-	//The length of time to wait before giving up, zero means infinite
-	drainer.Timeout = DrainerTimeout
-
+func createDrainer(mgrConfig *rest.Config) (*DrainManager, error) {
 	cs, err := kubernetes.NewForConfig(mgrConfig)
 	if err != nil {
 		return nil, err
 	}
-	drainer.Client = cs
-	drainer.DryRunStrategy = util.DryRunNone
-	drainer.Ctx = ctx
-
-	drainer.Out = writer{klog.Info}
-	drainer.ErrOut = writer{klog.Error}
-
-	// OnPodDeletedOrEvicted function is called when a pod is evicted/deleted; for printing progress output
-	drainer.OnPodDeletedOrEvicted = func(pod *corev1.Pod, usingEviction bool) {
-		var verbString string
-		if usingEviction {
-			verbString = "Evicted"
-		} else {
-			verbString = "Deleted"
-		}
-		msg := fmt.Sprintf("pod: %s:%s %s from node: %s", pod.ObjectMeta.Namespace, pod.ObjectMeta.Name, verbString, pod.Spec.NodeName)
-		klog.Info(msg)
-	}
-	return drainer, nil
+	return NewDrainManager(cs, DrainConfig{
+		BatchSize:          DefaultDrainBatchSize,
+		BatchTimeout:       DefaultDrainBatchTimeout,
+		EvictionRetryDelay: DefaultEvictionRetryDelay,
+	})
 }
 
 func (r *NodeMaintenanceReconciler) syncFinalizer(ctx context.Context, nm *v1beta1.NodeMaintenance, want bool) error {
@@ -323,15 +283,15 @@ func (r *NodeMaintenanceReconciler) clearNodeMaintenance(ctx context.Context, no
 	return r.syncTaints(ctx, node, false, taints...)
 }
 
-func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, drainer *drain.Helper) error {
+func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, manager *DrainManager) error {
 	if nm.Status.Phase != "" {
 		return nil
 	}
-	pending, errs := drainer.GetPodsForDeletion(nm.Spec.NodeName)
-	if len(errs) != 0 {
-		return fmt.Errorf("list pods for eviction: %w", errors.Join(errs...))
+	pending, err := manager.ListPodsForDeletion(ctx, nm.Spec.NodeName)
+	if err != nil {
+		return err
 	}
-	pods, err := drainer.Client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+	pods, err := manager.client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nm.Spec.NodeName).String(),
 	})
 	if err != nil {
@@ -340,33 +300,51 @@ func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, dra
 
 	nm.Status.Phase = v1beta1.MaintenanceRunning
 	nm.Status.OriginalScheduling = v1beta1.SchedulingPending
-	nm.Status.PendingPods = GetPodNameList(pending.Pods())
-	nm.Status.PendingPodsRefs = GetPodRefList(pending.Pods())
-	nm.Status.EvictionPods = len(nm.Status.PendingPods)
+	pendingPods := sortedDrainPods(pending)
+	nm.Status.PendingPods = GetPodNameList(pendingPods)
+	nm.Status.PendingPodsRefs = GetPodRefList(pendingPods)
+	nm.Status.EvictionPods = len(pendingPods)
 	nm.Status.TotalPods = len(pods.Items)
 	return nil
 }
 
-func reconcileDrain(nm *v1beta1.NodeMaintenance, drainer *drain.Helper) error {
+func reconcileDrain(ctx context.Context, nm *v1beta1.NodeMaintenance, manager *DrainManager) (ctrl.Result, error) {
+	result, err := manager.DrainNextBatch(ctx, nm.Spec.NodeName)
+	if ctx.Err() != nil {
+		return ctrl.Result{}, ctx.Err()
+	}
 	if nm.Status.Phase != v1beta1.MaintenanceSucceeded {
 		nm.Status.Phase = v1beta1.MaintenanceRunning
 	}
-	if err := drain.RunNodeDrain(drainer, nm.Spec.NodeName); err != nil {
-		if pending, _ := drainer.GetPodsForDeletion(nm.Spec.NodeName); pending != nil {
-			nm.Status.PendingPods = GetPodNameList(pending.Pods())
-			nm.Status.PendingPodsRefs = GetPodRefList(pending.Pods())
-			// DrainProgress measures the initial inventory.
-			if nm.Status.Phase != v1beta1.MaintenanceSucceeded && nm.Status.EvictionPods != 0 {
-				nm.Status.DrainProgress = max(0, (nm.Status.EvictionPods-len(nm.Status.PendingPods))*100/nm.Status.EvictionPods)
-			}
-		}
-		return err
+	updateDrainProgress(&nm.Status, result)
+	if err != nil {
+		nm.Status.LastError = err.Error()
+		return ctrl.Result{RequeueAfter: DrainErrorRequeueInterval}, nil
+	}
+	nm.Status.LastError = ""
+	if !result.Completed {
+		return ctrl.Result{RequeueAfter: DrainBatchRequeueInterval}, nil
 	}
 	nm.Status.Phase = v1beta1.MaintenanceSucceeded
 	nm.Status.DrainProgress = 100
-	nm.Status.PendingPods = nil
-	nm.Status.PendingPodsRefs = nil
-	return nil
+	return ctrl.Result{RequeueAfter: maintenanceCheckInterval}, nil
+}
+
+func updateDrainProgress(status *v1beta1.NodeMaintenanceStatus, result DrainResult) {
+	if !result.PendingKnown {
+		return
+	}
+	status.PendingPods = GetPodNameList(result.PendingPods)
+	status.PendingPodsRefs = GetPodRefList(result.PendingPods)
+	if status.Phase == v1beta1.MaintenanceSucceeded {
+		status.DrainProgress = 100
+	} else {
+		status.DrainProgress = 0
+		if status.EvictionPods > 0 {
+			progress := (status.EvictionPods - len(result.PendingPods)) * 100 / status.EvictionPods
+			status.DrainProgress = min(100, max(0, progress))
+		}
+	}
 }
 
 func (r *NodeMaintenanceReconciler) syncStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, before *v1beta1.NodeMaintenanceStatus) error {
@@ -390,15 +368,4 @@ func (r *NodeMaintenanceReconciler) syncStatus(ctx context.Context, nm *v1beta1.
 		}
 	}
 	return nil
-}
-
-// writer implements io.Writer interface as a pass-through for klog.
-type writer struct {
-	logFunc func(args ...interface{})
-}
-
-// Write passes string(p) into writer's logFunc and always returns len(p)
-func (w writer) Write(p []byte) (n int, err error) {
-	w.logFunc(string(p))
-	return len(p), nil
 }

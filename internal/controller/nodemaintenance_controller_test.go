@@ -67,7 +67,7 @@ var _ = Describe("Node Maintenance", func() {
 			})
 			When("Status was initalized", func() {
 				It("should be set for running with 2 pods to drain", func() {
-					Expect(initMaintenanceStatus(ctx, nm, drainer)).To(Succeed())
+					Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
 					Expect(nm.Status.Phase).To(Equal(v1beta1.MaintenanceRunning))
 					Expect(len(nm.Status.PendingPods)).To(Equal(2))
 					Expect(len(nm.Status.PendingPodsRefs)).To(Equal(2))
@@ -80,7 +80,7 @@ var _ = Describe("Node Maintenance", func() {
 				It("Should not modify the CR after initalization", func() {
 					nmCopy := nm.DeepCopy()
 					nmCopy.Status.Phase = v1beta1.MaintenanceFailed
-					Expect(initMaintenanceStatus(ctx, nmCopy, drainer)).To(Succeed())
+					Expect(initMaintenanceStatus(ctx, nmCopy, drainManager)).To(Succeed())
 					Expect(nmCopy.Status.Phase).To(Equal(v1beta1.MaintenanceFailed))
 					Expect(len(nmCopy.Status.PendingPods)).To(Equal(0))
 					Expect(len(nmCopy.Status.PendingPodsRefs)).To(Equal(0))

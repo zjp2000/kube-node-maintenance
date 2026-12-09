@@ -29,7 +29,6 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/kubectl/pkg/drain"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -53,7 +52,7 @@ var (
 	cancel       context.CancelFunc
 	fakeRecorder *record.FakeRecorder
 	r            *NodeMaintenanceReconciler
-	drainer      *drain.Helper
+	drainManager *DrainManager
 )
 
 func TestControllers(t *testing.T) {
@@ -106,10 +105,8 @@ var _ = BeforeSuite(func() {
 		Recorder:     fakeRecorder,
 	}
 	ctx, cancel = context.WithCancel(ctrl.SetupSignalHandler())
-	drainer, err = createDrainer(ctx, cfg)
+	drainManager, err = createDrainer(cfg)
 	Expect(err).NotTo(HaveOccurred())
-	// in test pods are not evicted, so don't wait forever for them
-	drainer.SkipWaitForDeleteTimeoutSeconds = 0
 
 	err = r.SetupWithManager(k8sManager)
 	Expect(err).NotTo(HaveOccurred())
