@@ -28,14 +28,6 @@ func RemoveString(slice []string, s string) (result []string) {
 	return result
 }
 
-// GetPodNameList returns a list of pod names from a pod list
-func GetPodNameList(pods []corev1.Pod) (result []string) {
-	for _, pod := range pods {
-		result = append(result, pod.ObjectMeta.Name)
-	}
-	return result
-}
-
 // GetPodRefList returns a list of pod references.
 func GetPodRefList(pods []corev1.Pod) (result []v1beta1.PodReference) {
 	for _, pod := range pods {
@@ -45,5 +37,4 @@ func GetPodRefList(pods []corev1.Pod) (result []v1beta1.PodReference) {
 		})
 	}
 	return result
-
 }

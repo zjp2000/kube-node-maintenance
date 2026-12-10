@@ -31,17 +31,8 @@ const (
 	NodeMaintenanceFinalizer string = "foregroundDeleteNodeMaintenance"
 )
 
-// MaintenancePhase contains the phase of maintenance
-type MaintenancePhase string
-
-const (
-	// MaintenanceRunning - maintenance has started its proccessing
-	MaintenanceRunning MaintenancePhase = "Running"
-	// MaintenanceSucceeded - maintenance has finished succesfuly, cordoned the node and evicted all pods (that could be evicted)
-	MaintenanceSucceeded MaintenancePhase = "Succeeded"
-	// MaintenanceFailed - maintenance has failed
-	MaintenanceFailed MaintenancePhase = "Failed"
-)
+// NodeMaintenanceReadyCondition indicates whether the node currently meets the maintenance goal.
+const NodeMaintenanceReadyCondition = "Ready"
 
 // SchedulingState records the node's scheduling state before maintenance.
 // +kubebuilder:validation:Enum=Pending;Cordoned;Uncordoned
@@ -65,44 +56,35 @@ type NodeMaintenanceSpec struct {
 }
 
 type PodReference struct {
-	// Namespace of the referent pod.
-	// More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
-	// +optional
-	Namespace string `json:"namespace,omitempty" protobuf:"bytes,2,opt,name=namespace"`
-	// Name of the referent pod.
-	// More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-	// +optional
-	Name string `json:"name,omitempty" protobuf:"bytes,3,opt,name=name"`
+	// +kubebuilder:validation:MinLength=1
+	Namespace string `json:"namespace"`
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
 }
 
 // NodeMaintenanceStatus defines the observed state of NodeMaintenance
 type NodeMaintenanceStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// Phase is the represtation of the maintenance progress (Running,Succeeded,Failed)
-	Phase MaintenancePhase `json:"phase,omitempty"`
-	// OriginalScheduling is Pending until the controller acquires the Lease and records the node's scheduling state. Omitted for legacy requests without a snapshot.
+	// OriginalScheduling records the node's scheduling state before maintenance.
+	// It is used to restore the node when NodeMaintenance is deleted.
 	OriginalScheduling SchedulingState `json:"originalScheduling,omitempty"`
-	// Percentage completion of draining the node
-	DrainProgress int `json:"drainProgress,omitempty"`
-	// The last time the status has been updated
-	LastUpdate metav1.Time `json:"lastUpdate,omitempty"`
-	// LastError represents the latest error if any in the latest reconciliation
-	LastError string `json:"lastError,omitempty"`
-	// PendingPods is a list of pending pods for eviction
-	PendingPods []string `json:"pendingPods,omitempty"`
-	// PendingPodsRefs is a list of refs of pending pods for eviction
-	PendingPodsRefs []PodReference `json:"pendingPodsRefs,omitempty"`
-	// TotalPods is the total number of all pods on the node from the start
-	TotalPods int `json:"totalpods,omitempty"`
-	// EvictionPods is the total number of pods up for eviction from the start
-	EvictionPods int `json:"evictionPods,omitempty"`
+
+	// PendingEvictions contains pods that are still waiting for eviction.
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	PendingEvictions []PodReference `json:"pendingEvictions,omitempty"`
+
+	// Conditions represent the observed state of NodeMaintenance.
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:scope=Cluster,shortName=nm
+//+kubebuilder:printcolumn:name="Ready",type=string,JSONPath=".status.conditions[?(@.type==\"Ready\")].status"
+//+kubebuilder:printcolumn:name="Reason",type=string,JSONPath=".status.conditions[?(@.type==\"Ready\")].reason"
 
 // NodeMaintenance is the Schema for the nodemaintenances API
 type NodeMaintenance struct {

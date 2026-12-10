@@ -16,7 +16,14 @@ spec:
     singular: nodemaintenance
   scope: Cluster
   versions:
-  - name: v1beta1
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
+      name: Reason
+      type: string
+    name: v1beta1
     schema:
       openAPIV3Schema:
         description: NodeMaintenance is the Schema for the nodemaintenances API
@@ -53,60 +60,95 @@ spec:
           status:
             description: NodeMaintenanceStatus defines the observed state of NodeMaintenance
             properties:
-              drainProgress:
-                description: Percentage completion of draining the node
-                type: integer
-              evictionPods:
-                description: EvictionPods is the total number of pods up for eviction
-                  from the start
-                type: integer
-              lastError:
-                description: LastError represents the latest error if any in the latest
-                  reconciliation
-                type: string
-              lastUpdate:
-                description: The last time the status has been updated
-                format: date-time
-                type: string
+              conditions:
+                description: Conditions represent the observed state of NodeMaintenance.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               originalScheduling:
-                description: OriginalScheduling is Pending until the controller acquires
-                  the Lease and records the node's scheduling state. Omitted for legacy
-                  requests without a snapshot.
+                description: |-
+                  OriginalScheduling records the node's scheduling state before maintenance.
+                  It is used to restore the node when NodeMaintenance is deleted.
                 enum:
                 - Pending
                 - Cordoned
                 - Uncordoned
                 type: string
-              pendingPods:
-                description: PendingPods is a list of pending pods for eviction
-                items:
-                  type: string
-                type: array
-              pendingPodsRefs:
-                description: PendingPodsRefs is a list of refs of pending pods for
-                  eviction
+              pendingEvictions:
+                description: PendingEvictions contains pods that are still waiting
+                  for eviction.
                 items:
                   properties:
                     name:
-                      description: |-
-                        Name of the referent pod.
-                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      minLength: 1
                       type: string
                     namespace:
-                      description: |-
-                        Namespace of the referent pod.
-                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+                      minLength: 1
                       type: string
+                  required:
+                  - name
+                  - namespace
                   type: object
                 type: array
-              phase:
-                description: Phase is the represtation of the maintenance progress
-                  (Running,Succeeded,Failed)
-                type: string
-              totalpods:
-                description: TotalPods is the total number of all pods on the node
-                  from the start
-                type: integer
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
             type: object
         type: object
     served: true

@@ -65,30 +65,28 @@ var _ = Describe("Node Maintenance", func() {
 				DeferCleanup(cleanupPod, ctx, podTwo)
 				nm = getTestNM("node-maintenance-cr-initMaintenanceStatus", taintedNodeName)
 			})
-			When("Status was initalized", func() {
-				It("should be set for running with 2 pods to drain", func() {
-					Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
-					Expect(nm.Status.Phase).To(Equal(v1beta1.MaintenanceRunning))
-					Expect(len(nm.Status.PendingPods)).To(Equal(2))
-					Expect(len(nm.Status.PendingPodsRefs)).To(Equal(2))
-					Expect(nm.Status.EvictionPods).To(Equal(2))
-					Expect(nm.Status.TotalPods).To(Equal(2))
-					Expect(nm.Status.DrainProgress).To(Equal(0))
-				})
+			It("initializes the pending inventory and Ready condition", func() {
+				nm.Annotations = map[string]string{initializeSchedulingAnnotation: "true"}
+				nm.Generation = 1
+
+				Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
+				ready := expectReady(Default, nm, metav1.ConditionUnknown, reasonInitializing)
+				Expect(ready.Message).To(Equal("Initializing node maintenance."))
+				Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingPending))
+				Expect(nm.Status.PendingEvictions).To(Equal(GetPodRefList([]corev1.Pod{*podOne, *podTwo})))
 			})
-			When("Node Maintenance CR was initalized", func() {
-				It("Should not modify the CR after initalization", func() {
-					nmCopy := nm.DeepCopy()
-					nmCopy.Status.Phase = v1beta1.MaintenanceFailed
-					Expect(initMaintenanceStatus(ctx, nmCopy, drainManager)).To(Succeed())
-					Expect(nmCopy.Status.Phase).To(Equal(v1beta1.MaintenanceFailed))
-					Expect(len(nmCopy.Status.PendingPods)).To(Equal(0))
-					Expect(len(nmCopy.Status.PendingPodsRefs)).To(Equal(0))
-					Expect(nmCopy.Status.EvictionPods).To(Equal(0))
-					Expect(nmCopy.Status.TotalPods).To(Equal(0))
-					Expect(nmCopy.Status.DrainProgress).To(Equal(0))
-					Expect(nmCopy.Status.LastUpdate).To(BeZero())
-				})
+
+			It("rebuilds the inventory without overwriting an existing snapshot", func() {
+				nm.Status.OriginalScheduling = v1beta1.SchedulingCordoned
+				Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
+				expectReady(Default, nm, metav1.ConditionUnknown, reasonInitializing)
+				Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingCordoned))
+
+				setReadyCondition(nm, metav1.ConditionTrue, reasonMaintenanceActive, messageMaintenanceActive)
+				nm.Status.PendingEvictions = nil
+				before := nm.Status.DeepCopy()
+				Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
+				Expect(nm.Status).To(Equal(*before))
 			})
 		})
 
@@ -156,20 +154,14 @@ var _ = Describe("Node Maintenance", func() {
 				DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed()) })
 			})
 			It("should cordon node and add proper taints", func() {
-				By("check nm CR status was success")
+				By("Checking that the node is ready for maintenance")
 				maintenance := &v1beta1.NodeMaintenance{}
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
 
-				Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceSucceeded))
+				expectReady(Default, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
 				Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
-				Expect(len(maintenance.Status.PendingPods)).To(Equal(0))
-				Expect(len(maintenance.Status.PendingPodsRefs)).To(Equal(0))
-				Expect(maintenance.Status.EvictionPods).To(Equal(2))
-				Expect(maintenance.Status.TotalPods).To(Equal(2))
-				Expect(maintenance.Status.DrainProgress).To(Equal(100))
-				Expect(maintenance.Status.LastError).To(Equal(""))
-				Expect(maintenance.Status.LastUpdate).NotTo(BeZero())
-				verifyEvent(corev1.EventTypeNormal, utils.EventReasonSucceedMaintenance, utils.EventMessageSucceedMaintenance)
+				Expect(maintenance.Status.PendingEvictions).To(BeEmpty())
+				verifyEvent(corev1.EventTypeNormal, utils.EventReasonMaintenanceReady, messageMaintenanceActive)
 
 				By("Check whether node was cordoned")
 				node := &corev1.Node{}
@@ -220,9 +212,8 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
 				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(latePod), latePod))).To(BeTrue())
 				Expect(k8sClient.Get(ctx, nmKey, current)).To(Succeed())
-				Expect(current.Status.Phase).To(Equal(v1beta1.MaintenanceSucceeded))
-				Expect(current.Status.DrainProgress).To(Equal(100))
-				Expect(current.Status.PendingPodsRefs).To(BeEmpty())
+				expectReady(Default, current, metav1.ConditionTrue, reasonMaintenanceActive)
+				Expect(current.Status.PendingEvictions).To(BeEmpty())
 				Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
 				Expect(currentNode.Spec.Unschedulable).To(BeTrue())
 				Expect(isTaintExist(currentNode, drainTaint.Key, drainTaint.Effect)).To(BeTrue())
@@ -261,7 +252,7 @@ var _ = Describe("Node Maintenance", func() {
 				Eventually(func(g Gomega) {
 					g.Expect(k8sClient.Get(ctx, nmKey, maintenance)).To(Succeed())
 					g.Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingCordoned))
-					g.Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceSucceeded))
+					expectReady(g, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 
 				Expect(k8sClient.Delete(ctx, nm)).To(Succeed())
@@ -281,22 +272,17 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
 				DeferCleanup(k8sClient.Delete, ctx, nm)
 			})
-			It("should fail on non existing node", func() {
-				By("check nm CR status and whether LastError was updated")
+			It("reports the missing node as a blocked maintenance", func() {
 				maintenance := &v1beta1.NodeMaintenance{}
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
 
-				Expect(len(maintenance.Status.PendingPods)).To(Equal(0))
-				Expect(len(maintenance.Status.PendingPodsRefs)).To(Equal(0))
-				Expect(maintenance.Status.EvictionPods).To(Equal(0))
-				Expect(maintenance.Status.TotalPods).To(Equal(0))
-				Expect(maintenance.Status.DrainProgress).To(Equal(0))
-				Expect(maintenance.Status.LastError).To(Equal(fmt.Sprintf("nodes \"%s\" not found", invalidNodeName)))
-				Expect(maintenance.Status.LastUpdate).NotTo(BeZero())
-				Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceFailed))
+				Expect(maintenance.Status.PendingEvictions).To(BeEmpty())
+				Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingPending))
+				ready := expectReady(Default, maintenance, metav1.ConditionFalse, reasonNodeNotFound)
+				Expect(ready.Message).To(Equal(fmt.Sprintf("nodes %q not found", invalidNodeName)))
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)
-				verifyEvent(corev1.EventTypeWarning, utils.EventReasonFailedMaintenance, utils.EventMessageFailedMaintenance)
-				verifyNoEvent(corev1.EventTypeNormal, utils.EventReasonSucceedMaintenance, utils.EventMessageSucceedMaintenance)
+				verifyEvent(corev1.EventTypeWarning, utils.EventReasonMaintenanceBlocked, ready.Message)
+				verifyNoEvent(corev1.EventTypeNormal, utils.EventReasonMaintenanceReady, messageMaintenanceActive)
 			})
 		})
 		When("nm CR is deleted and NMO finalizer is already removed", func() {
@@ -322,7 +308,7 @@ var _ = Describe("Node Maintenance", func() {
 				maintenance := &v1beta1.NodeMaintenance{}
 				Eventually(func(g Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
-					g.Expect(maintenance.Status.Phase).To(Equal(v1beta1.MaintenanceSucceeded))
+					expectReady(g, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 
 				By("Deleting the nm CR — NMO will uncordon and remove its finalizer, but test/blocker keeps the object alive")

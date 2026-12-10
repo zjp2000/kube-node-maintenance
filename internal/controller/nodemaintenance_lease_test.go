@@ -63,6 +63,8 @@ func TestReconcileLeaseAcquisitionFailure(t *testing.T) {
 			}
 			before := getNode()
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
+			g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+			beforeStatus := nm.Status.DeepCopy()
 			result, err := r.Reconcile(ctx, req)
 			if tc.requeue != 0 {
 				g.Expect(err).NotTo(HaveOccurred())
@@ -74,9 +76,11 @@ func TestReconcileLeaseAcquisitionFailure(t *testing.T) {
 			g.Expect(getNode()).To(Equal(before))
 			g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 			g.Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
-			g.Expect(nm.Status.Phase).To(Equal(v1beta1.MaintenanceRunning))
 			if tc.requeue != 0 {
-				g.Expect(nm.Status.LastError).To(BeEmpty())
+				g.Expect(nm.Status).To(Equal(*beforeStatus))
+			} else {
+				ready := expectReady(g, nm, metav1.ConditionUnknown, reasonReconcileError)
+				g.Expect(ready.Message).To(ContainSubstring(tc.err.Error()))
 			}
 		})
 	}
@@ -101,12 +105,13 @@ func TestReconcileSkipsFinalStatusWhenCanceled(t *testing.T) {
 		return base.RoundTrip(req)
 	})
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
+	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+	before := nm.Status.DeepCopy()
 	_, err := r.Reconcile(ctx, req)
 	g.Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "unexpected error: %v", err)
 	g.Expect(gets).To(Equal(2))
 	g.Expect(r.Get(t.Context(), req.NamespacedName, nm)).To(Succeed())
-	g.Expect(nm.Status.LastError).To(BeEmpty())
-	g.Expect(nm.Status.LastUpdate).To(BeZero())
+	g.Expect(nm.Status).To(Equal(*before))
 }
 
 func TestReconcileDeletionWithLease(t *testing.T) {
@@ -185,8 +190,9 @@ func TestReconcileDeletionWithLease(t *testing.T) {
 				switch mode {
 				case "renewal failure":
 					g.Expect(errors.Is(err, lost)).To(BeTrue(), "unexpected error: %v", err)
-					g.Expect(nm.Status.LastError).To(ContainSubstring(lost.Error()))
-					g.Expect(nm.Status.Phase).To(Equal(v1beta1.MaintenanceRunning))
+					ready := expectReady(g, nm, metav1.ConditionUnknown, reasonLeaseLost)
+					g.Expect(ready.Message).To(ContainSubstring(lost.Error()))
+					g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
 					g.Expect(releases).To(BeZero())
 					g.Expect(r.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 					g.Expect(node.Spec.Unschedulable).To(BeTrue())
@@ -314,17 +320,17 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 				g.Expect(result).To(Equal(ctrl.Result{}))
 				g.Expect(blocked.Load()).To(BeZero(), "drain request must have exited")
 				g.Expect(requests).To(Equal(3))
-				g.Expect(server.lists.Load()).To(Equal(int32(3)), "no refresh or additional batch after lease loss")
+				g.Expect(server.lists.Load()).To(Equal(int32(2)), "no refresh or additional batch after lease loss")
 				if block == "discovery" {
 					g.Expect(evictions.Load()).To(BeZero())
 				} else {
 					g.Expect(evictions.Load()).To(Equal(int32(5)), "no retries after lease loss")
 				}
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-				g.Expect(nm.Status.Phase).To(Equal(v1beta1.MaintenanceRunning))
-				g.Expect(nm.Status.LastError).To(ContainSubstring("lease renewal failed"))
+				ready := expectReady(g, nm, metav1.ConditionUnknown, reasonLeaseLost)
+				g.Expect(ready.Message).To(ContainSubstring("lease renewal failed"))
 				g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
-				g.Expect(nm.Status.EvictionPods).To(Equal(7))
+				g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("pod-00", "pod-01", "pod-02", "pod-03", "pod-04", "pod-05", "pod-06")))
 				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 				g.Expect(node.Spec.Unschedulable).To(BeTrue())
 
@@ -337,16 +343,16 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 				g.Expect(evictions.Load()).To(Equal(int32(5)), "recovery still does only one batch")
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 				g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
-				g.Expect(nm.Status.DrainProgress).To(Equal(71))
-				g.Expect(nm.Status.PendingPods).To(Equal([]string{"pod-05", "pod-06"}))
-				g.Expect(nm.Status.LastError).To(BeEmpty())
+				expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
+				g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("pod-05", "pod-06")))
 
 				result, err = r.Reconcile(ctx, req)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
 				g.Expect(evictions.Load()).To(Equal(int32(7)))
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-				g.Expect(nm.Status.Phase).To(Equal(v1beta1.MaintenanceSucceeded))
+				expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
+				g.Expect(nm.Status.PendingEvictions).To(BeEmpty())
 			})
 		})
 	}
@@ -356,7 +362,7 @@ func leaseTestObjects(deleting bool) (*v1beta1.NodeMaintenance, *corev1.Node) {
 	node := getNode("node")
 	node.UID = "node-uid"
 	nm := getTestNM("maintenance", node.Name)
-	nm.Status.Phase = v1beta1.MaintenanceRunning
+	setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
 	nm.Status.OriginalScheduling = v1beta1.SchedulingPending
 	if deleting {
 		nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
@@ -410,6 +416,11 @@ type leaseTestTransport func(*http.Request) (*http.Response, error)
 func (fn leaseTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
 
 func leaseTestResponse(code int, obj any) (*http.Response, error) {
+	if status, ok := obj.(*metav1.Status); ok {
+		status = status.DeepCopy()
+		status.APIVersion, status.Kind = "v1", "Status"
+		obj = status
+	}
 	body, err := json.Marshal(obj)
 	if err != nil {
 		return nil, err

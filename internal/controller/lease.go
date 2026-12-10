@@ -36,6 +36,10 @@ func (r *NodeMaintenanceReconciler) acquireLease(ctx context.Context, node *core
 	return r.LeaseManager.RequestLease(ctx, node.DeepCopy(), LeaseDuration)
 }
 
+type leaseRenewalError struct{ error }
+
+func (e leaseRenewalError) Unwrap() error { return e.error }
+
 func (r *NodeMaintenanceReconciler) runWithLeaseRenewal(ctx context.Context, node *corev1.Node, execute func(context.Context) (ctrl.Result, error)) (result ctrl.Result, err error) {
 	workCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -53,7 +57,7 @@ func (r *NodeMaintenanceReconciler) runWithLeaseRenewal(ctx context.Context, nod
 		// Joining the goroutine also synchronizes the read of renewErr.
 		<-done
 		if renewErr != nil {
-			result, err = ctrl.Result{}, fmt.Errorf("lease renewal failed, abort maintenance: %w", renewErr)
+			result, err = ctrl.Result{}, leaseRenewalError{fmt.Errorf("lease renewal failed, abort maintenance: %w", renewErr)}
 		} else if err == nil && ctx.Err() != nil {
 			result, err = ctrl.Result{}, ctx.Err()
 		}

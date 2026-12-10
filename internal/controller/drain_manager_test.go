@@ -204,7 +204,7 @@ func TestDrainTimeoutRefreshesInventory(t *testing.T) {
 					return
 				}
 				g.Expect(result.PendingKnown).To(BeTrue())
-				g.Expect(GetPodNameList(result.PendingPods)).To(Equal([]string{"pod-00"}))
+				g.Expect(podNames(result.PendingPods)).To(Equal([]string{"pod-00"}))
 				server.evict = nil
 				result, err = manager.DrainNextBatch(t.Context(), drainTestNode)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -226,7 +226,7 @@ func TestDrainUsesOfficialPodFilters(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	list, err := manager.ListPodsForDeletion(t.Context(), drainTestNode)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(GetPodNameList(list.Pods())).To(ConsistOf("emptydir", "bare"))
+	g.Expect(podNames(list.Pods())).To(ConsistOf("emptydir", "bare"))
 	g.Expect(list.Warnings()).To(ContainSubstring("ignoring DaemonSet-managed Pods"))
 
 	cs.PrependReactor("get", "daemonsets", func(clienttesting.Action) (bool, runtime.Object, error) {
@@ -259,6 +259,13 @@ func TestDrainDoesNotFallBackToDelete(t *testing.T) {
 	g.Expect(result.PendingKnown).To(BeTrue())
 	g.Expect(result.PendingPods).To(HaveLen(1))
 	g.Expect(result.Completed).To(BeFalse())
+}
+
+func podNames(pods []corev1.Pod) (names []string) {
+	for _, pod := range pods {
+		names = append(names, pod.Name)
+	}
+	return names
 }
 
 func drainTestPods(nodeName string, count int) []runtime.Object {

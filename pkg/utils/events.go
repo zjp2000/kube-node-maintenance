@@ -9,15 +9,13 @@ import (
 const (
 	// events reasons
 	EventReasonBeginMaintenance   = "BeginMaintenance"
-	EventReasonFailedMaintenance  = "FailedMaintenance"
-	EventReasonSucceedMaintenance = "SucceedMaintenance"
+	EventReasonMaintenanceReady   = "MaintenanceReady"
+	EventReasonMaintenanceBlocked = "MaintenanceBlocked"
 	EventReasonUncordonNode       = "UncordonNode"
 	EventReasonRemovedMaintenance = "RemovedMaintenance"
 
 	// events messages
 	EventMessageBeginMaintenance   = "Begin a node maintenance"
-	EventMessageFailedMaintenance  = "Failed a node maintenance"
-	EventMessageSucceedMaintenance = "Node maintenance was succeeded"
 	EventMessageUncordonNode       = "Uncordon a node"
 	EventMessageRemovedMaintenance = "Removed a node maintenance"
 )

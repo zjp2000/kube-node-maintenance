@@ -101,6 +101,10 @@ func sortedDrainPods(list *drain.PodDeleteList) []corev1.Pod {
 }
 
 func (m *DrainManager) DrainNextBatch(ctx context.Context, nodeName string) (DrainResult, error) {
+	return m.drainNextBatch(ctx, nodeName, nil)
+}
+
+func (m *DrainManager) drainNextBatch(ctx context.Context, nodeName string, onPending func([]corev1.Pod) error) (DrainResult, error) {
 	batchCtx, cancel := context.WithTimeout(ctx, m.config.BatchTimeout)
 	defer cancel()
 	helper := m.newHelper(batchCtx) // Leave Helper.Timeout at zero; this context owns the deadline.
@@ -120,7 +124,14 @@ func (m *DrainManager) DrainNextBatch(ctx context.Context, nodeName string) (Dra
 	if len(pods) == 0 {
 		return DrainResult{PendingKnown: true, Completed: true}, nil
 	}
+	if onPending != nil {
+		if err := onPending(pods); err != nil {
+			return DrainResult{}, err
+		}
+	}
 
+	evictions := &observedEvictions{Interface: helper.Client}
+	helper.Client = evictions
 	batch := pods[:min(len(pods), m.config.BatchSize)]
 	result := DrainResult{Processed: len(batch)}
 	// shortcut: kubectl joins all workers but its retry sleep isn't cancellable; revisit when upstream makes it so.
@@ -146,6 +157,9 @@ func (m *DrainManager) DrainNextBatch(ctx context.Context, nodeName string) (Dra
 		return result, nil
 	}
 	result.PendingPods = pending
+	if err := evictions.blocked(pending); err != nil {
+		batchErr = errors.Join(batchErr, err)
+	}
 	return result, batchErr
 }
 

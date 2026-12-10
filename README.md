@@ -44,10 +44,18 @@ make deploy IMG=kube-node-maintenance:dev
 
 ```sh
 kubectl apply -k config/samples
+kubectl get nm
+kubectl describe nm nodemaintenance-sample
 kubectl get nm nodemaintenance-sample -o yaml
 ```
 
-`nm` 是 `NodeMaintenance` 的缩写。查看 `status.phase` 和 `status.drainProgress` 判断首次排空进度；若驱逐受阻，检查 `status.lastError` 和 `status.pendingPodsRefs`。`Succeeded` 表示首次排空完成。节点仍不可调度，后来绑定到节点的可驱逐 Pod 也会在后续检查中被驱逐。
+`nm` 是 `NodeMaintenance` 的缩写。`kubectl get nm` 显示 `Ready` 和 `Reason`；详情见 `status.conditions` 中的 `Ready`：
+
+- `True`：节点当前已禁止调度，且没有待驱逐的 Pod。这不代表维护结束；后续发现新的可驱逐 Pod 时，`Ready` 可变回 `False`，完成驱逐后再恢复为 `True`。
+- `False`：已知维护目标尚未达到。查看 Condition 的 `reason`、`message` 以及 `status.pendingEvictions` 中的 Pod 命名空间和名称。
+- `Unknown`：当前无法可靠确认维护状态，待驱逐列表可能是上一轮确认的结果。空列表不代表维护已就绪。
+
+`status.originalScheduling` 记录维护前的调度状态，用于删除请求时恢复节点。
 
 维护结束后，删除请求并确认节点恢复到维护前的调度状态：
 
@@ -56,6 +64,12 @@ kubectl delete nm nodemaintenance-sample
 kubectl get nodes
 ```
 
-升级控制器前先更新 CRD（`make install`）。如果旧版会给节点打 `remediation.medik8s.io/exclude-from-remediation=true` 标签，先用旧版结束现有维护；新版不再添加或清理该标签。旧版创建且已开始维护的请求可能没有调度快照，删除这类请求不会自动 uncordon，需要人工确认是否恢复调度。
+## 升级
+
+本次直接修改 `v1beta1` 的 Status schema，不向后兼容。不双写旧字段；读取 Status 的脚本需要改用 Condition。不要让新旧控制器同时运行。
+
+1. 检查所有活动的维护请求。保留 `originalScheduling` 中已有的 `Cordoned`、`Uncordoned` 或 `Pending`；对缺少快照且已开始维护的请求，先人工确认节点原始调度状态，新版不会猜测快照或自动 uncordon。若旧版会打 `remediation.medik8s.io/exclude-from-remediation=true` 标签，先用旧版结束现有维护；新版不再管理该标签。
+2. 停止旧控制器，然后更新 CRD（`make install`），再部署新控制器。
+3. 检查已有快照不变，`Ready` 已初始化，`pendingEvictions` 已按当前 Pod 清单重建。
 
 如需卸载控制器，先确认所有维护请求都已删除且节点调度状态符合预期，再执行 `make undeploy`。

@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/onsi/gomega"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,7 +32,7 @@ func TestReconcilePersistsDrainBatchStatus(t *testing.T) {
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 	lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error { return nil }}
 	r := newLeaseTestReconciler(t, lm, interceptor.Funcs{}, nm, node)
-	server := newDrainTestServer(drainTestPods(node.Name, 13)...)
+	server := newDrainTestServer(drainTestPods(node.Name, 18)...)
 	base := r.MgrConfig.Transport
 	failList := int32(-1)
 	r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
@@ -40,72 +44,123 @@ func TestReconcilePersistsDrainBatchStatus(t *testing.T) {
 		}
 		return server.roundTrip(req)
 	})
-	server.evict = func(req *http.Request, name string) error {
-		if name == "pod-00" {
-			return errors.New("cannot evict pod-00")
-		}
-		return server.removePod(req.Context(), name)
-	}
-	check := func(phase v1beta1.MaintenancePhase, progress int, pending []string, lastError string) {
+	check := func(status metav1.ConditionStatus, reason string, pending []string, message string) {
 		t.Helper()
 		g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-		g.Expect(nm.Status.Phase).To(Equal(phase))
-		g.Expect(nm.Status.DrainProgress).To(Equal(progress))
-		g.Expect(nm.Status.EvictionPods).To(Equal(13))
-		g.Expect(nm.Status.TotalPods).To(Equal(13))
-		g.Expect(nm.Status.PendingPods).To(Equal(pending))
-		var refs []v1beta1.PodReference
-		for _, name := range pending {
-			refs = append(refs, v1beta1.PodReference{Namespace: testNamespace, Name: name})
-		}
-		g.Expect(nm.Status.PendingPodsRefs).To(Equal(refs))
-		g.Expect(nm.Status.LastUpdate).NotTo(BeZero())
-		if lastError == "" {
-			g.Expect(nm.Status.LastError).To(BeEmpty())
-		} else {
-			g.Expect(nm.Status.LastError).To(ContainSubstring(lastError))
-		}
+		ready := expectReady(g, nm, status, reason)
+		g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs(pending...)))
+		g.Expect(ready.Message).To(ContainSubstring(message))
 	}
 
 	result, err := r.Reconcile(ctx, req)
 	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(DrainBatchRequeueInterval))
+	pending := []string{"pod-05", "pod-06", "pod-07", "pod-08", "pod-09", "pod-10", "pod-11", "pod-12", "pod-13", "pod-14", "pod-15", "pod-16", "pod-17"}
+	check(metav1.ConditionFalse, reasonDraining, pending, "remaining pods")
+
+	server.evict = func(req *http.Request, name string) error {
+		if name == "pod-05" {
+			return errors.New("cannot evict pod-05")
+		}
+		return server.removePod(req.Context(), name)
+	}
+	result, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.RequeueAfter).To(Equal(DrainErrorRequeueInterval))
-	pending := []string{"pod-00", "pod-05", "pod-06", "pod-07", "pod-08", "pod-09", "pod-10", "pod-11", "pod-12"}
-	check(v1beta1.MaintenanceRunning, 30, pending, "cannot evict pod-00")
+	pending = slices.Delete(pending, 1, 5)
+	check(metav1.ConditionFalse, reasonDrainError, pending, "cannot evict pod-05")
 
 	server.evict = nil
 	failList = server.lists.Load() + 1 // Fail the refresh, not the initial list.
 	result, err = r.Reconcile(ctx, req)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.RequeueAfter).To(Equal(DrainErrorRequeueInterval))
-	check(v1beta1.MaintenanceRunning, 30, pending, "cannot refresh pending Pods")
+	check(metav1.ConditionUnknown, reasonDrainError, pending, "cannot refresh pending Pods")
 
 	failList = -1
 	result, err = r.Reconcile(ctx, req)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
-	check(v1beta1.MaintenanceSucceeded, 100, nil, "")
+	check(metav1.ConditionTrue, reasonMaintenanceActive, nil, messageMaintenanceActive)
 
 	for i := range 6 {
 		_, err := server.pods.CoreV1().Pods(testNamespace).Create(ctx, getTestPod(fmt.Sprintf("late-%d", i), node.Name), metav1.CreateOptions{})
 		g.Expect(err).NotTo(HaveOccurred())
 	}
+	server.evict = func(req *http.Request, name string) error {
+		current := &v1beta1.NodeMaintenance{}
+		if err := r.Get(req.Context(), client.ObjectKeyFromObject(nm), current); err != nil {
+			return err
+		}
+		if ready := readyCondition(&current.Status); ready == nil || ready.Status != metav1.ConditionFalse ||
+			ready.Reason != reasonDraining || len(current.Status.PendingEvictions) != 6 {
+			t.Errorf("unexpected pre-eviction status: %+v", current.Status)
+		}
+		return server.removePod(req.Context(), name)
+	}
 	result, err = r.Reconcile(ctx, req)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.RequeueAfter).To(Equal(DrainBatchRequeueInterval))
-	check(v1beta1.MaintenanceSucceeded, 100, []string{"late-5"}, "")
+	check(metav1.ConditionFalse, reasonDraining, []string{"late-5"}, "remaining pods")
+
+	server.evict = nil
+	result, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
+	check(metav1.ConditionTrue, reasonMaintenanceActive, nil, messageMaintenanceActive)
 }
 
-func TestDrainProgressClampsAtZeroWithNewPods(t *testing.T) {
-	g := NewWithT(t)
-	status := v1beta1.NodeMaintenanceStatus{Phase: v1beta1.MaintenanceRunning, EvictionPods: 1, DrainProgress: 50}
-	result := DrainResult{PendingKnown: true}
-	for _, name := range []string{"new", "original"} {
-		result.PendingPods = append(result.PendingPods, *getTestPod(name, drainTestNode))
+func TestReconcileReportsEvictionRejections(t *testing.T) {
+	for _, rejection := range []string{"PDB blocks eviction", "API server rate limit"} {
+		t.Run(rejection, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx := t.Context()
+				nm, node := leaseTestObjects(false)
+				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
+				lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error { return nil }}
+				r := newLeaseTestReconciler(t, lm, interceptor.Funcs{}, nm, node)
+				server := newDrainTestServer(drainTestPods(node.Name, 1)...)
+				base := r.MgrConfig.Transport
+				r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
+					if strings.HasPrefix(req.URL.Path, "/api/v1/nodes/") {
+						return base.RoundTrip(req)
+					}
+					return server.roundTrip(req)
+				})
+				events := r.Recorder.(*record.FakeRecorder).Events
+
+				for batch := range 2 {
+					message := fmt.Sprintf("%s (batch %d)", rejection, batch)
+					server.evict = func(*http.Request, string) error {
+						return apiErrors.NewTooManyRequests(message, 0)
+					}
+					start := time.Now()
+					result, err := r.Reconcile(ctx, req)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(result.RequeueAfter).To(Equal(DrainErrorRequeueInterval))
+					g.Expect(time.Since(start)).To(BeNumerically(">=", DefaultDrainBatchTimeout))
+					g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+					ready := expectReady(g, nm, metav1.ConditionFalse, reasonEvictionBlocked)
+					g.Expect(ready.Message).To(ContainSubstring(testNamespace + "/pod-00"))
+					g.Expect(ready.Message).To(ContainSubstring(message))
+					g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("pod-00")))
+				}
+				g.Expect(events).To(Receive(ContainSubstring("Normal BeginMaintenance")))
+				g.Expect(events).To(Receive(ContainSubstring("Warning MaintenanceBlocked")))
+				g.Expect(events).NotTo(Receive())
+
+				server.evict = nil
+				result, err := r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
+				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+				expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
+				g.Expect(nm.Status.PendingEvictions).To(BeEmpty())
+				g.Expect(events).To(Receive(ContainSubstring("Normal MaintenanceReady")))
+			})
+		})
 	}
-	updateDrainProgress(&status, result)
-	g.Expect(status.DrainProgress).To(BeZero())
-	g.Expect(status.PendingPods).To(Equal([]string{"new", "original"}))
 }
 
 func TestMaintenanceUpdateKeepsBatchRequeueSchedule(t *testing.T) {
@@ -117,7 +172,7 @@ func TestMaintenanceUpdateKeepsBatchRequeueSchedule(t *testing.T) {
 	current.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
 	g.Expect(maintenanceUpdateRequiresReconcile(update)).To(BeFalse(), "adding own finalizer should not queue another batch")
 	old.Finalizers = current.Finalizers
-	current.Status.Phase = v1beta1.MaintenanceRunning
+	setReadyCondition(current, metav1.ConditionUnknown, reasonInitializing, "")
 	g.Expect(maintenanceUpdateRequiresReconcile(update)).To(BeFalse(), "writing status should not bypass RequeueAfter")
 	current.Finalizers = nil
 	g.Expect(maintenanceUpdateRequiresReconcile(update)).To(BeTrue(), "restore removed finalizer")

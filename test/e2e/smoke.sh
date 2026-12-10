@@ -100,8 +100,12 @@ for ((i = 0; i < 30; i++)); do
 done
 test "$i" -lt 30
 kubectl get pod pdb-workload >/dev/null
+pending=$(kubectl get "$resource" -o 'jsonpath={.status.pendingEvictions[0].namespace}/{.status.pendingEvictions[0].name}')
+test "$pending" = default/pdb-workload
 kubectl delete poddisruptionbudget keep-workload
-kubectl wait "$resource" --for=jsonpath='{.status.phase}'=Succeeded --timeout=90s
+kubectl wait "$resource" --for=condition=Ready --timeout=90s
+test "$(kubectl get "$resource" --no-headers | awk '{print $2, $3}')" = 'True MaintenanceActive'
+test -z "$(kubectl get "$resource" -o 'jsonpath={.status.pendingEvictions[*].name}')"
 pod=$(kubectl get pod pdb-workload --ignore-not-found -o name)
 test -z "$pod"
 
