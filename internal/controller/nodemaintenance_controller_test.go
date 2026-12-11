@@ -66,13 +66,12 @@ var _ = Describe("Node Maintenance", func() {
 				nm = getTestNM("node-maintenance-cr-initMaintenanceStatus", taintedNodeName)
 			})
 			It("initializes the pending inventory and Ready condition", func() {
-				nm.Annotations = map[string]string{initializeSchedulingAnnotation: "true"}
 				nm.Generation = 1
 
 				Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
 				ready := expectReady(Default, nm, metav1.ConditionUnknown, reasonInitializing)
 				Expect(ready.Message).To(Equal("Initializing node maintenance."))
-				Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingPending))
+				Expect(nm.Status.OriginalScheduling).To(BeEmpty())
 				Expect(nm.Status.PendingEvictions).To(Equal(GetPodRefList([]corev1.Pod{*podOne, *podTwo})))
 			})
 
@@ -116,16 +115,17 @@ var _ = Describe("Node Maintenance", func() {
 			})
 		})
 
-		It("should not open scheduling during cleanup without a snapshot", func() {
+		It("should not update the node during cleanup without a snapshot", func() {
 			nodeOne.Spec.Unschedulable = true
 			nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, nodeUnschedulableTaint, drainTaint)
 			Expect(k8sClient.Create(ctx, nodeOne)).To(Succeed())
 			DeferCleanup(k8sClient.Delete, ctx, nodeOne)
 
+			before := nodeOne.DeepCopy()
 			Expect(r.clearNodeMaintenance(ctx, nodeOne, "")).To(Succeed())
-			Expect(nodeOne.Spec.Unschedulable).To(BeTrue())
-			Expect(nodeOne.Spec.Taints).To(ContainElement(nodeUnschedulableTaint))
-			Expect(nodeOne.Spec.Taints).NotTo(ContainElement(drainTaint))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOne), nodeOne)).To(Succeed())
+			Expect(nodeOne.ResourceVersion).To(Equal(before.ResourceVersion))
+			Expect(nodeOne.Spec).To(Equal(before.Spec))
 		})
 	})
 
@@ -246,7 +246,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
 				DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed()) })
 			})
-			It("should leave the node cordoned after deletion", func() {
+			It("should restore the original cordon after deletion", func() {
 				maintenance := &v1beta1.NodeMaintenance{}
 				nmKey := client.ObjectKeyFromObject(nm)
 				Eventually(func(g Gomega) {
@@ -255,12 +255,16 @@ var _ = Describe("Node Maintenance", func() {
 					expectReady(g, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 
+				node := &corev1.Node{}
+				nodeKey := client.ObjectKey{Name: nm.Spec.NodeName}
+				Expect(k8sClient.Get(ctx, nodeKey, node)).To(Succeed())
+				node.Spec.Unschedulable = false
+				Expect(k8sClient.Update(ctx, node)).To(Succeed())
 				Expect(k8sClient.Delete(ctx, nm)).To(Succeed())
 				Eventually(func() bool {
 					return apierrors.IsNotFound(k8sClient.Get(ctx, nmKey, maintenance))
 				}, defaultTimeout, defaultInterval).Should(BeTrue())
-				node := &corev1.Node{}
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOne), node)).To(Succeed())
+				Expect(k8sClient.Get(ctx, nodeKey, node)).To(Succeed())
 				Expect(node.Spec.Unschedulable).To(BeTrue())
 				Expect(node.Spec.Taints).To(ContainElement(nodeUnschedulableTaint))
 				Expect(node.Spec.Taints).NotTo(ContainElement(drainTaint))
@@ -277,7 +281,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
 
 				Expect(maintenance.Status.PendingEvictions).To(BeEmpty())
-				Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingPending))
+				Expect(maintenance.Status.OriginalScheduling).To(BeEmpty())
 				ready := expectReady(Default, maintenance, metav1.ConditionFalse, reasonNodeNotFound)
 				Expect(ready.Message).To(Equal(fmt.Sprintf("nodes %q not found", invalidNodeName)))
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)

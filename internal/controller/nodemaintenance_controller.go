@@ -202,20 +202,11 @@ func (r *NodeMaintenanceReconciler) finishDeletion(ctx context.Context, nm *v1be
 }
 
 func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx, statusCtx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, manager *DrainManager, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, DrainResult, error) {
-	if err := ctx.Err(); err != nil {
+	if err := r.ensureOriginalScheduling(ctx, nm, node, before); err != nil {
 		return ctrl.Result{}, DrainResult{}, err
 	}
-	if nm.Status.OriginalScheduling == v1beta1.SchedulingPending {
-		nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
-		if node.Spec.Unschedulable {
-			nm.Status.OriginalScheduling = v1beta1.SchedulingCordoned
-		}
-		// Persist the snapshot before making any changes to the node.
-		if err := r.syncStatus(statusCtx, nm, before); err != nil {
-			nm.Status.OriginalScheduling = v1beta1.SchedulingPending
-			return ctrl.Result{}, DrainResult{}, fmt.Errorf("save original scheduling state: %w", err)
-		}
-		nm.Status.DeepCopyInto(before)
+	if err := ctx.Err(); err != nil {
+		return ctrl.Result{}, DrainResult{}, err
 	}
 
 	if err := r.syncTaints(ctx, node, true, nodeUnschedulableTaint, drainTaint); err != nil {
@@ -259,13 +250,6 @@ func (r *NodeMaintenanceReconciler) syncFinalizer(ctx context.Context, nm *v1bet
 		if !controllerutil.AddFinalizer(nm, v1beta1.NodeMaintenanceFinalizer) {
 			return nil
 		}
-		// Record eligibility with the finalizer so a failed first Status write cannot make a new CR look legacy.
-		if nm.Status.OriginalScheduling == "" && readyCondition(&nm.Status) == nil {
-			if nm.Annotations == nil {
-				nm.Annotations = make(map[string]string)
-			}
-			nm.Annotations[initializeSchedulingAnnotation] = "true"
-		}
 	} else if !controllerutil.RemoveFinalizer(nm, v1beta1.NodeMaintenanceFinalizer) {
 		return nil
 	}
@@ -295,22 +279,24 @@ func (r *NodeMaintenanceReconciler) syncCordon(ctx context.Context, node *corev1
 	return nil
 }
 
-// clearNodeMaintenance restores scheduling only when the original state is known.
 func (r *NodeMaintenanceReconciler) clearNodeMaintenance(ctx context.Context, node *corev1.Node, original v1beta1.SchedulingState) error {
-	taints := []corev1.Taint{drainTaint}
 	switch original {
+	case "":
+		return nil // Without a snapshot, this request never modified the node.
 	case v1beta1.SchedulingCordoned:
 		if err := r.syncCordon(ctx, node, true); err != nil {
 			return err
 		}
+		return r.syncTaints(ctx, node, false, drainTaint)
 	case v1beta1.SchedulingUncordoned:
 		// Uncordon first so the node controller doesn't re-add the unschedulable taint.
 		if err := r.syncCordon(ctx, node, false); err != nil {
 			return err
 		}
-		taints = append(taints, nodeUnschedulableTaint)
+		return r.syncTaints(ctx, node, false, drainTaint, nodeUnschedulableTaint)
+	default:
+		return fmt.Errorf("invalid original scheduling state: %q", original)
 	}
-	return r.syncTaints(ctx, node, false, taints...)
 }
 
 func reconcileDrain(ctx context.Context, manager *DrainManager, nodeName string, onPending func([]corev1.Pod) error) (ctrl.Result, DrainResult, error) {

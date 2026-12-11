@@ -35,11 +35,10 @@ const (
 const NodeMaintenanceReadyCondition = "Ready"
 
 // SchedulingState records the node's scheduling state before maintenance.
-// +kubebuilder:validation:Enum=Pending;Cordoned;Uncordoned
+// +kubebuilder:validation:Enum=Cordoned;Uncordoned
 type SchedulingState string
 
 const (
-	SchedulingPending    SchedulingState = "Pending"
 	SchedulingCordoned   SchedulingState = "Cordoned"
 	SchedulingUncordoned SchedulingState = "Uncordoned"
 )
@@ -65,7 +64,8 @@ type PodReference struct {
 // NodeMaintenanceStatus defines the observed state of NodeMaintenance
 type NodeMaintenanceStatus struct {
 	// OriginalScheduling records the node's scheduling state before maintenance.
-	// It is used to restore the node when NodeMaintenance is deleted.
+	// An empty value means the snapshot has not been persisted and this
+	// maintenance request has not modified the node. Once set, it is not changed.
 	OriginalScheduling SchedulingState `json:"originalScheduling,omitempty"`
 
 	// PendingEvictions contains pods that are still waiting for eviction.

@@ -123,9 +123,9 @@ spec:
               originalScheduling:
                 description: |-
                   OriginalScheduling records the node's scheduling state before maintenance.
-                  It is used to restore the node when NodeMaintenance is deleted.
+                  An empty value means the snapshot has not been persisted and this
+                  maintenance request has not modified the node. Once set, it is not changed.
                 enum:
-                - Pending
                 - Cordoned
                 - Uncordoned
                 type: string

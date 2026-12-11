@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,8 +19,6 @@ import (
 )
 
 const (
-	initializeSchedulingAnnotation = "nodemaintenance.zjp2000.github.io/initialize-scheduling"
-
 	reasonInitializing         = "Initializing"
 	reasonDraining             = "Draining"
 	reasonEvictionBlocked      = "EvictionBlocked"
@@ -52,12 +52,8 @@ func setReadyCondition(nm *v1beta1.NodeMaintenance, status metav1.ConditionStatu
 }
 
 func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, manager *DrainManager) error {
-	needsSnapshot := nm.Status.OriginalScheduling == "" && nm.Annotations[initializeSchedulingAnnotation] == "true"
-	if ready := readyCondition(&nm.Status); ready != nil && ready.Reason != reasonInitializationFailed && !needsSnapshot {
+	if ready := readyCondition(&nm.Status); ready != nil && ready.Reason != reasonInitializationFailed {
 		return nil
-	}
-	if needsSnapshot {
-		nm.Status.OriginalScheduling = v1beta1.SchedulingPending
 	}
 	pending, err := manager.ListPodsForDeletion(ctx, nm.Spec.NodeName)
 	if err != nil {
@@ -66,6 +62,33 @@ func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, man
 	}
 	updatePendingEvictions(&nm.Status, DrainResult{PendingKnown: true, PendingPods: pending.Pods()})
 	setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
+	return nil
+}
+
+func (r *NodeMaintenanceReconciler) ensureOriginalScheduling(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, before *v1beta1.NodeMaintenanceStatus) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch nm.Status.OriginalScheduling {
+	case v1beta1.SchedulingCordoned, v1beta1.SchedulingUncordoned:
+		return nil
+	case "":
+		// The snapshot has not been persisted.
+	default:
+		return fmt.Errorf("invalid original scheduling state: %q", nm.Status.OriginalScheduling)
+	}
+
+	previousStatus := nm.Status.DeepCopy()
+	nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
+	if node.Spec.Unschedulable {
+		nm.Status.OriginalScheduling = v1beta1.SchedulingCordoned
+	}
+	if err := r.syncStatus(ctx, nm, before); err != nil {
+		// Prevent finish from saving an unconfirmed snapshot.
+		previousStatus.DeepCopyInto(&nm.Status)
+		return fmt.Errorf("save original scheduling state: %w", err)
+	}
+	nm.Status.DeepCopyInto(before)
 	return nil
 }
 

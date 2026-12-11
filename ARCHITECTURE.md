@@ -82,7 +82,7 @@ Controller 直接 Watch `NodeMaintenance`，并未为 Node、Pod 或 PDB 注册�
 | `status.pendingEvictions` | 最近一次可靠确认的剩余待驱逐 Pod 集合 |
 | `status.conditions` | 当前维护目标的观测结果，目前使用 `Ready` Condition |
 
-`originalScheduling` 的合法值为 `Pending`、`Cordoned` 和 `Uncordoned`；历史请求可能缺少该字段。`Pending` 表示尚未在取得 Lease 后采集快照，不代表原始节点不可调度或可调度。
+`originalScheduling` 是可选字段，合法值为 `Cordoned` 和 `Uncordoned`。字段缺失表示本次维护尚未持久化快照，也未修改节点。一旦写入，快照在当前 CR 生命周期内不再重新采集或覆盖。
 
 `pendingEvictions` 的每个元素由 `namespace`、`name` 组成，使用复合键的 list-map 表示。它不是驱逐历史，也不是专门的 PDB 阻塞列表。`conditions` 以 `type` 为 list-map 键。
 
@@ -170,7 +170,7 @@ Reconcile
 ├── runWithLeaseRenewal
 │   ├── 重新 Get(Node)，检查 UID
 │   ├── reconcileMaintenance（非删除分支）
-│   │   ├── 保存原始调度快照（syncStatus）
+│   │   ├── ensureOriginalScheduling（按需同步持久化调度快照）
 │   │   ├── syncTaints
 │   │   ├── syncCordon
 │   │   └── reconcileDrain
@@ -210,10 +210,10 @@ flowchart TD
 
 ### 5.1 进入维护
 
-1. 确保 Finalizer 存在。新请求同时记录初始化 annotation，避免首次 Status 写入失败后的重试被误判为缺失快照的历史请求。
-2. 使用 drain 的过滤规则获取初始待驱逐 Pod 清单，初始化 Status。新请求的快照为 `Pending`，Ready 为 `Unknown / Initializing`。此时尚未修改节点。
+1. 确保 Finalizer 已持久化，写入失败则直接返回错误。
+2. 使用 drain 的过滤规则获取初始待驱逐 Pod 清单，并将 Ready 初始化为 `Unknown / Initializing`。此时不采集调度快照，也不修改节点。
 3. 读取 Node 并申请节点维护 Lease。取得 Lease 后启动续期 goroutine，再次读取 Node 并比较 UID，防止在申请 Lease 期间节点已被替换。
-4. 若 `originalScheduling=Pending`，根据 `node.spec.unschedulable` 保存 `Cordoned` 或 `Uncordoned`，并先成功写入 Status，再修改节点。
+4. 若 `originalScheduling` 为空，根据最新 Node 的 `spec.unschedulable` 采集 `Cordoned` 或 `Uncordoned`，在修改节点前同步持久化快照。已有有效快照则直接复用；非法值会中止维护。
 5. 为节点同步两个 `NoSchedule` 污点，随后确保 `spec.unschedulable=true`：
    - `node.kubernetes.io/unschedulable`
    - `nodemaintenance.zjp2000.github.io/drain`
@@ -241,7 +241,7 @@ flowchart TD
     C -->|否| H[检查并释放自身持有的遗留 Lease]
     C -->|是| D{取得 Lease?}
     D -->|被占用| R[保留 Finalizer / 重试]
-    D -->|是| E[续期保护下恢复调度 / 清除污点]
+    D -->|是| E[仅在有有效快照时恢复调度与清除污点]
     E --> F[取消并等待续期 goroutine 退出]
     F --> G[完成状态同步]
     G --> H
@@ -257,11 +257,11 @@ flowchart TD
 | --- | --- | --- | --- |
 | `Uncordoned` | 恢复为 false | 移除匹配污点 | 移除匹配污点 |
 | `Cordoned` | 保持或恢复为 true | 不主动移除 | 移除匹配污点 |
-| `Pending` 或缺失 | 不修改 | 不修改 | 移除匹配污点 |
+| 缺失 | 不修改 | 不修改 | 不修改 |
 
 原本可调度时，先 uncordon 再删除污点，避免节点控制器因仍处于不可调度状态而重新添加标准污点。其他非目标污点保持不变。原始快照仅记录调度开关，而不是所有污点或外部组件的操作意图。
 
-节点存在时，即使用户已经要求删除维护 CR，也必须先获得 Lease 才清理节点；Lease 被占用或清理失败均保留 Finalizer。节点已不存在时不创建新 Lease，只检查遗留 Lease。
+节点存在时，删除流程即使没有快照也会先获取 Lease，以便协调并清理可能已经取得的 Lease。Lease 被占用或清理失败均保留 Finalizer；非法快照会返回错误，不修改节点。节点已不存在时不创建新 Lease，只检查遗留 Lease。
 
 只有清理及 Lease 释放完成，才能移除自身 Finalizer；移除失败后仍可继续重试。若其他控制器添加了 Finalizer，本项目不会替其移除。
 
@@ -366,7 +366,7 @@ sequenceDiagram
     L-->>R: nil
     R->>R: 创建 workCtx
     par 维护业务逻辑
-        R->>A: Node / Pod / Eviction 操作（workCtx 或子 Context）
+        R->>A: 快照 Status / Node / Pod / Eviction 操作（workCtx 或子 Context）
     and 续期保护
         loop 每 10 分钟（本轮仍在执行时）
             G->>L: RequestLease（10 秒超时）
@@ -387,7 +387,7 @@ sequenceDiagram
 
 函数退出时取消 Context 并等待续期 goroutine 完成，确保不会遗留本轮续期任务，同时同步读取续期错误。若续期确实失败，优先返回 `leaseRenewalError`；原始 Reconcile Context 仍有效时写入 `Ready=Unknown / LeaseLost`，下一轮重新申请 Lease。
 
-调度快照、必要的中间 Status 以及最终 Status 使用原始 Reconcile Context 写入，因此工作 Context 被取消不意味着所有状态写入立即停止。取消是协作式的，不会强制终止 goroutine，也不能撤回 API Server 已接受的请求。
+调度快照使用 `workCtx` 写入；初始 Pod 清单、普通观测 Status 和最终 Status 仍使用原始 Reconcile Context。取消不能撤回 API Server 已接受的请求。如果快照写入返回错误，即便服务端可能已提交，本轮也会回滚内存中的快照并停止节点操作，下一轮重新读取 CR 后再继续。
 
 正常维护轮次结束时不释放 Lease。下一轮协调重新申请或确认所有权；维护就绪后的周期复查通常远短于 10 分钟，因此续期 goroutine 主要保护较长的单轮操作，而非跨 Reconcile 长期驻留。
 
@@ -434,11 +434,11 @@ Validating Webhook 注册 CREATE / UPDATE，`failurePolicy=Fail`，不拦截 DEL
 | 批次超时 / 部分驱逐成功 | 父 Context 有效时重新获取待驱逐清单，依据实际结果决定后续操作 |
 | Pod 清单刷新失败 | PendingKnown=false，保留上一次可靠清单；不凭空标记就绪 |
 | Node 更新冲突 | 返回错误并在后续轮次重新获取实际状态 |
-| 调度快照写入失败 | 不执行后续节点修改，重新尝试保存快照 |
+| 调度快照写入失败 | 本轮不执行节点修改或驱逐；下一轮重新读取 CR，只有仍无快照才采集并写入 |
 | 非删除流程 Node 不存在 | Ready=False / NodeNotFound；本轮不安排主动重试 |
 | 删除时 Node 不存在 | 不申请新 Lease，检查并释放自身持有的遗留 Lease |
 | 删除时清理或释放失败 | 保留 Finalizer，重新协调 |
-| 原始调度状态未知 | 不猜测调度开关，不主动清理标准 unschedulable 污点 |
+| 删除时无调度快照 | 不修改节点，继续清理 Lease 和 Finalizer |
 
 ## 10. 可观测性与运行配置
 
@@ -478,15 +478,6 @@ Manager 提供 `/healthz` 和 `/readyz`，后者检查 webhook server 启动状�
 
 ## 13. 兼容性与升级边界
 
-当前 `v1beta1` Status schema 直接变更，不向后兼容，不双写旧字段。读取 Phase 或旧错误/Pod 列表字段的脚本需要适配 Conditions 和新 Status 模型。
-
-推荐先用旧控制器结束所有维护请求，确认节点恢复正常，再停止旧控制器、运行 `make install` 更新 CRD，最后部署新控制器。不得让新旧控制器同时运行。
-
-必须保留活动请求时，应事先核对以下事项：
-
-- 保留已有的 `originalScheduling`（`Pending`、`Cordoned`、`Uncordoned`）；对于缺少快照且已开始维护的历史请求，应人工确认原始调度状态。新版不会根据已经 cordon 的节点猜测原始快照。
-- 若历史版本会设置 `remediation.medik8s.io/exclude-from-remediation=true` 标签，先由旧版本结束相关维护；当前控制器不再管理该标签。
-- 更新 CRD 后确认已有快照未被覆盖、Ready 已初始化、pendingEvictions 按实际 Pod 清单重新建立。
-- 若历史版本使用不同的 Lease 命名空间，应在变更前结束活动维护，确保所有协作组件的命名空间一致。旧 Lease 不会自动迁移。
+本次直接修改 `v1beta1` Status schema，不向后兼容，也不迁移历史数据。必须先用旧控制器正常清理所有维护请求，确认节点调度状态已恢复，再停止旧控制器、运行 `make install` 更新 CRD，最后部署新控制器。不得让新旧控制器同时运行，也不要将旧维护请求交给新版接管。
 
 卸载前应清理全部维护 CR 并检查节点恢复情况，避免遗留污点、禁止调度状态或无法正常处理的 Finalizer。

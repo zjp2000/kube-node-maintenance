@@ -156,6 +156,8 @@ kubectl -n kube-node-maintenance-system logs \
 
 进一步查看 `status.conditions` 中的 `reason`、`message` 和 `status.pendingEvictions`。待驱逐列表是最近一次可靠确认的剩余 Pod 集合，并不专指 PDB 阻塞的 Pod；列表为空也不一定表示维护就绪。
 
+控制器取得节点维护 Lease 后，根据最新 Node 的 `spec.unschedulable` 记录 `status.originalScheduling`（`Cordoned` 或 `Uncordoned`）。只有快照持久化成功后，才会修改节点或驱逐 Pod。字段缺失表示本次请求尚未修改节点；快照写入后不会被覆盖。
+
 维护就绪后，可以由管理员执行实际检修操作。`Ready=True` 不是永久保证，发现新的待驱逐 Pod 后可能重新变为 `False`。执行影响节点的操作前应再次核验节点和相关工作负载状态。
 
 ### 5. 结束维护
@@ -166,7 +168,7 @@ kubectl get node maintenance-worker
 kubectl get node maintenance-worker -o yaml
 ```
 
-删除请求触发 Finalizer 清理。原本可调度的节点会恢复为可调度；原本已 cordon 的节点继续保持禁止调度。如果原始调度状态未知，控制器不会猜测或擅自 uncordon。
+删除请求触发 Finalizer 清理。原本可调度的节点会恢复为可调度；原本已 cordon 的节点继续保持禁止调度。如果没有原始调度快照，控制器仍会处理 Lease 和 Finalizer，但不修改节点，也不移除任何污点。
 
 若删除长时间未完成，请检查控制器日志、CR、节点和 Lease 状态，不要直接移除 Finalizer 绕过清理。
 
@@ -214,7 +216,7 @@ test/e2e/            kind 端到端测试
 
 ### 升级与卸载
 
-当前 `v1beta1` Status schema 与早期实现不兼容，旧状态字段不再双写。建议先结束旧版本的维护请求、确认节点恢复正常，再停止旧控制器、更新 CRD（`make install`）并部署新控制器。不要让新旧控制器同时运行。若必须保留活动请求，应先阅读[架构文档中的兼容性说明](ARCHITECTURE.md#兼容性与升级边界)。
+本次直接修改 `v1beta1`，不提供历史数据迁移。升级前必须用旧控制器正常清理所有维护请求并确认节点调度状态已恢复，再停止旧控制器、更新 CRD（`make install`）并部署新控制器。不要让新旧控制器同时运行，也不要将旧维护请求交给新版接管。
 
 卸载前必须确认所有维护请求均已删除、节点调度状态符合预期：
 
