@@ -221,9 +221,7 @@ test/e2e/            kind 端到端测试
 - Webhook 不检查控制平面节点的 etcd quorum，也不提供原子性的维护请求唯一性约束。仅在隔离测试 worker 上使用。
 - 不负责实际节点升级、重启、故障修复、跨节点维护编排或生产级高可用保障。
 
-### 升级与卸载
-
-本次事件驱动改造不修改现有 `v1beta1` Status Schema，也不增加 RBAC 权限。对于仍使用历史 Status Schema 的版本，项目不提供数据迁移：必须先用旧控制器正常清理所有维护请求并确认节点调度状态已恢复，再停止旧控制器、更新 CRD（`make install`）并部署新控制器。不要让新旧控制器同时运行，也不要将历史 Schema 的维护请求交给新版接管。
+### 卸载
 
 卸载前必须确认所有维护请求均已删除、节点调度状态符合预期：
 
@@ -239,6 +237,5 @@ kind delete cluster --name maintenance
 
 ## 项目来源与许可证
 
-项目参考 [medik8s/node-maintenance-operator](https://github.com/medik8s/node-maintenance-operator) 的节点维护实现，并在当前代码中对控制器流程、分批驱逐、Lease 生命周期和状态模型进行了调整。
 
 项目采用 [Apache License 2.0](LICENSE)，保留相关源文件中的上游版权声明。

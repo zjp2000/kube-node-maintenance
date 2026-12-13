@@ -17,7 +17,7 @@
 | 可观测性 | Conditions、待驱逐 Pod 列表、Events |
 | 退出维护时清理 | Finalizer、原始调度状态快照 |
 
-非目标包括实际节点升级、重启、自动故障修复、etcd quorum 校验、多节点维护编排、严格分布式互斥与强制安全隔离。本次不实现 Pod Admission Webhook、scheduler 插件、NoExecute、绕过 PDB 的 Pod DELETE 或节点级网络隔离，也不修改 XNet。
+非目标包括实际节点升级、重启、自动故障修复、etcd quorum 校验、多节点维护编排、严格分布式互斥与强制安全隔离。本次不实现 Pod Admission Webhook、scheduler 插件、NoExecute、绕过 PDB 的 Pod DELETE 或节点级网络隔离。
 
 ## 2. 整体架构
 
