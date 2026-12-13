@@ -215,14 +215,14 @@ DrainManager 复用 `kubectl/pkg/drain` 的 Pod 过滤、Eviction 重试和终�
 
 | 配置 | 当前值 |
 | --- | --- |
-| 每批最大 Pod 数 | 5 |
+| 每批最大 Pod 数 | 默认 20，可通过 `--drain-batch-size` 配置 |
 | 批次 Context 超时 | 5 分钟 |
 | Eviction 错误重试延迟 | 2 秒 |
 | DaemonSet Pod | 忽略 |
 | 无控制器管理的 Pod / emptyDir Pod | 允许驱逐 |
 | GracePeriodSeconds | -1，沿用 Pod 配置 |
 
-每轮先获取待驱逐 Pod，按 namespace/name 排序并选取前 5 个；执行驱逐后重新获取剩余清单。驱逐请求成功不等于 Pod 已消失，因此完成判断以可靠的实际观测为准。
+每轮先获取待驱逐 Pod，按 namespace/name 排序，选取不超过配置批次大小的首批 Pod 并发驱逐，再重新获取剩余清单。驱逐请求成功不等于 Pod 已消失，因此完成判断以可靠的实际观测为准。
 
 批次超时后，在父 Context 仍有效时重新查询剩余 Pod，保留部分成功的进度。5 分钟不是整个 Reconcile 的硬性时间上限；当前批次同步执行，仍可能占用 Worker，且稳定排序可能导致后续 Pod 长期等待。
 

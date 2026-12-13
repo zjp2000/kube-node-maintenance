@@ -62,44 +62,59 @@ func TestDrainConfig(t *testing.T) {
 }
 
 func TestDrainNextBatchConcurrency(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		g := NewWithT(t)
-		server := newDrainTestServer(drainTestPods(drainTestNode, 13)...)
-		manager := newTestDrainManager(t, server.roundTrip, DrainConfig{5, time.Minute, time.Second})
-		remaining := 13
-		for _, batchSize := range []int{5, 5, 3} {
-			var started atomic.Int32
-			evict := make(chan struct{})
-			server.evict = func(req *http.Request, name string) error {
-				started.Add(1)
-				<-evict // Keep every request in flight to measure actual concurrency.
-				return server.removePod(req.Context(), name)
-			}
-			var result DrainResult
-			var err error
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				result, err = manager.DrainNextBatch(t.Context(), drainTestNode)
-			}()
-			synctest.Wait()
-			inFlight := started.Load()
-			close(evict)
-			<-done
-			remaining -= batchSize
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(inFlight).To(Equal(int32(batchSize)))
-			g.Expect(started.Load()).To(Equal(inFlight))
-			g.Expect(result.Processed).To(Equal(batchSize))
-			g.Expect(result.PendingKnown).To(BeTrue())
-			g.Expect(result.PendingPods).To(HaveLen(remaining))
-			g.Expect(result.Completed).To(Equal(remaining == 0))
-			g.Expect(server.gets.Load()).To(Equal(int32(13 - remaining)))
-			for i, pod := range result.PendingPods {
-				g.Expect(pod.Name).To(Equal(fmt.Sprintf("pod-%02d", 13-remaining+i)))
-			}
-		}
-	})
+	for _, tc := range []struct {
+		pods, batchSize int
+		batches         []int
+	}{
+		{0, DefaultDrainBatchSize, []int{0}},
+		{1, DefaultDrainBatchSize, []int{1}},
+		{20, DefaultDrainBatchSize, []int{20}},
+		{21, DefaultDrainBatchSize, []int{20, 1}},
+		{53, DefaultDrainBatchSize, []int{20, 20, 13}},
+		{13, 5, []int{5, 5, 3}},
+		{3, 1, []int{1, 1, 1}},
+	} {
+		t.Run(fmt.Sprintf("pods=%d/batch=%d", tc.pods, tc.batchSize), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				server := newDrainTestServer(drainTestPods(drainTestNode, tc.pods)...)
+				manager := newTestDrainManager(t, server.roundTrip, DrainConfig{tc.batchSize, time.Minute, time.Second})
+				remaining := tc.pods
+				for _, batchSize := range tc.batches {
+					var started atomic.Int32
+					evict := make(chan struct{})
+					server.evict = func(req *http.Request, name string) error {
+						started.Add(1)
+						<-evict // Keep every request in flight to measure actual concurrency.
+						return server.removePod(req.Context(), name)
+					}
+					var result DrainResult
+					var err error
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						result, err = manager.DrainNextBatch(t.Context(), drainTestNode)
+					}()
+					synctest.Wait()
+					inFlight := started.Load()
+					close(evict)
+					<-done
+					remaining -= batchSize
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(inFlight).To(Equal(int32(batchSize)))
+					g.Expect(started.Load()).To(Equal(inFlight))
+					g.Expect(result.Processed).To(Equal(batchSize))
+					g.Expect(result.PendingKnown).To(BeTrue())
+					g.Expect(result.PendingPods).To(HaveLen(remaining))
+					g.Expect(result.Completed).To(Equal(remaining == 0))
+					g.Expect(server.gets.Load()).To(Equal(int32(tc.pods - remaining)))
+					for i, pod := range result.PendingPods {
+						g.Expect(pod.Name).To(Equal(fmt.Sprintf("pod-%02d", tc.pods-remaining+i)))
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestDrainPDBRetryWaitsForDeletion(t *testing.T) {

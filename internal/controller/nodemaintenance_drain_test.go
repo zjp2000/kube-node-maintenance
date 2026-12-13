@@ -24,6 +24,49 @@ import (
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 )
 
+func TestReconcileUsesDrainBatchSize(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		pods, batchSize int
+		remaining       []int
+	}{
+		{"default", 53, DefaultDrainBatchSize, []int{33, 13, 0}},
+		{"custom", 11, 10, []int{1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			nm, node := leaseTestObjects(false)
+			lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error { return nil }}
+			r := newLeaseTestReconciler(t, lm, interceptor.Funcs{}, nm, node)
+			r.DrainBatchSize = tc.batchSize
+			server := newDrainTestServer(drainTestPods(node.Name, tc.pods)...)
+			base := r.MgrConfig.Transport
+			r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
+				if strings.HasPrefix(req.URL.Path, "/api/v1/nodes/") {
+					return base.RoundTrip(req)
+				}
+				return server.roundTrip(req)
+			})
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
+			for _, remaining := range tc.remaining {
+				result, err := r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+				g.Expect(nm.Status.PendingEvictions).To(HaveLen(remaining))
+				if remaining == 0 {
+					g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
+					expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
+				} else {
+					g.Expect(result.RequeueAfter).To(Equal(DrainBatchRequeueInterval))
+					expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
+				}
+			}
+		})
+	}
+}
+
 func TestReconcilePersistsDrainBatchStatus(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
@@ -32,6 +75,7 @@ func TestReconcilePersistsDrainBatchStatus(t *testing.T) {
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 	lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error { return nil }}
 	r := newLeaseTestReconciler(t, lm, interceptor.Funcs{}, nm, node)
+	r.DrainBatchSize = 5
 	server := newDrainTestServer(drainTestPods(node.Name, 18)...)
 	base := r.MgrConfig.Transport
 	failList := int32(-1)

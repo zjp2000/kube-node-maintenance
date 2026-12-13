@@ -402,6 +402,7 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 						return cl.Patch(ctx, obj, patch, opts...)
 					},
 				}, nm, node)
+				r.DrainBatchSize = 5
 				base := r.MgrConfig.Transport
 				firstPass := true
 				server.evict = func(*http.Request, string) error {
@@ -520,7 +521,8 @@ func newLeaseTestReconciler(t *testing.T, lm lease.Manager, funcs interceptor.Fu
 	})
 	return &NodeMaintenanceReconciler{
 		Client: cl, LeaseManager: lm, Recorder: record.NewFakeRecorder(10),
-		MgrConfig: &rest.Config{Host: "https://test", QPS: -1, Transport: transport},
+		MgrConfig:      &rest.Config{Host: "https://test", QPS: -1, Transport: transport},
+		DrainBatchSize: DefaultDrainBatchSize,
 	}
 }
 

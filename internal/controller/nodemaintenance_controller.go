@@ -49,10 +49,11 @@ const maintenanceCheckInterval = time.Minute
 // NodeMaintenanceReconciler reconciles a NodeMaintenance object
 type NodeMaintenanceReconciler struct {
 	client.Client
-	Scheme       *runtime.Scheme
-	MgrConfig    *rest.Config
-	LeaseManager lease.Manager
-	Recorder     record.EventRecorder
+	Scheme         *runtime.Scheme
+	MgrConfig      *rest.Config
+	LeaseManager   lease.Manager
+	Recorder       record.EventRecorder
+	DrainBatchSize int
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -130,7 +131,7 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	manager, err := createDrainer(r.MgrConfig)
+	manager, err := createDrainer(r.MgrConfig, r.DrainBatchSize)
 	if err != nil {
 		return finish(ctrl.Result{}, err)
 	}
@@ -240,13 +241,13 @@ func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx, statusCtx context.
 	})
 }
 
-func createDrainer(mgrConfig *rest.Config) (*DrainManager, error) {
+func createDrainer(mgrConfig *rest.Config, batchSize int) (*DrainManager, error) {
 	cs, err := kubernetes.NewForConfig(mgrConfig)
 	if err != nil {
 		return nil, err
 	}
 	return NewDrainManager(cs, DrainConfig{
-		BatchSize:          DefaultDrainBatchSize,
+		BatchSize:          batchSize,
 		BatchTimeout:       DefaultDrainBatchTimeout,
 		EvictionRetryDelay: DefaultEvictionRetryDelay,
 	})

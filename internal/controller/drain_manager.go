@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	DefaultDrainBatchSize     = 5
+	DefaultDrainBatchSize     = 20
 	DefaultDrainBatchTimeout  = 5 * time.Minute
 	DefaultEvictionRetryDelay = 2 * time.Second
 	DrainBatchRequeueInterval = time.Second
