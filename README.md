@@ -2,7 +2,7 @@
 
 基于 Kubernetes Operator 模式的声明式节点维护控制器。
 
-通过 `NodeMaintenance` 自定义资源声明节点维护意图，由控制器负责节点调度隔离、Pod 驱逐、维护状态跟踪以及退出维护时的节点清理。维护请求存在期间，控制器持续检查节点状态，而不是仅执行一次 `kubectl drain`。
+通过 `NodeMaintenance` 自定义资源声明节点维护意图，由控制器负责节点调度约束、Pod 驱逐、维护状态跟踪以及退出维护时的节点清理。项目采用 **Event-driven Continuous Node Maintenance（事件驱动的持续节点维护）**：维护请求存在期间，Pod 和 Node 的相关变化主动触发协调，同时每分钟复查一次。
 
 > **项目定位：** 用于 Kubernetes 节点维护机制的学习、开发和隔离测试集群验证，尚未作为生产级节点维护方案验证。请只在测试 worker 节点上操作。
 
@@ -19,7 +19,7 @@
 | 操作方式 | 命令式执行 | 声明式 CR |
 | 维护意图 | 由调用方管理 | 持久化在 `NodeMaintenance` 中 |
 | 失败或进程重启 | 由调用方决定是否重试 | 基于实际状态重新协调 |
-| 维护期间的状态变化 | 需要外部检查 | 周期性检查并重新协调 |
+| 维护期间的状态变化 | 需要外部检查 | Pod / Node 事件触发协调，每分钟复查兜底 |
 | 进度与诊断 | 命令输出 | Conditions、待驱逐 Pod、Events |
 | 退出维护 | 调用方执行恢复操作 | 删除 CR，触发 Finalizer 清理 |
 
@@ -28,6 +28,7 @@
 ## 核心特性
 
 - **声明式维护与幂等协调**：基于 CR 和节点实际状态执行维护操作，支持重试及控制器重启后的恢复。
+- **事件驱动的持续维护**：监听 NodeMaintenance、Pod 和 Node，及时发现新绑定的 Pod，恢复被外部修改的 cordon 和维护污点；使用 `spec.nodeName` Field Index 反向映射维护请求，独立 Predicate 过滤无关更新，经 WorkQueue 合并后统一协调，并保留一分钟周期性兜底。
 - **分批 Pod 驱逐**：复用 kubectl drain 的过滤和驱逐能力，控制单批规模与超时，使用 Eviction API 遵守 PDB 约束；不支持 Eviction API 时拒绝降级为直接删除 Pod。
 - **节点级 Lease 协调**：提供 Lease 申请、续期和释放机制，续期失败时取消本轮工作 Context，避免继续发起后续维护操作。
 - **维护前状态持久化与清理**：首次修改节点前保存原始调度状态，删除 CR 时通过 Finalizer 清理维护污点并恢复已知的原始调度状态。
@@ -40,9 +41,13 @@
 flowchart TB
     User[用户 / 运维平台] -->|创建 / 删除 CR| API[Kubernetes API Server]
     API -->|AdmissionReview| Webhook[Validating Webhook]
-    API -->|Watch NodeMaintenance| RC[NodeMaintenanceReconciler]
+    API -->|Watch NodeMaintenance / Pod / Node| Watch[Informer / Cache]
     subgraph Operator[Controller Manager]
         Webhook
+        Watch --> Filter[独立 Predicate / Field Index 映射]
+        Filter --> Queue[WorkQueue]
+        Queue --> RC[NodeMaintenanceReconciler]
+        RC -->|一分钟兜底| Queue
         RC --> Node[节点状态与污点同步]
         RC --> DM[DrainManager]
         RC --> LM[LeaseManager]
@@ -158,7 +163,7 @@ kubectl -n kube-node-maintenance-system logs \
 
 控制器取得节点维护 Lease 后，根据最新 Node 的 `spec.unschedulable` 记录 `status.originalScheduling`（`Cordoned` 或 `Uncordoned`）。只有快照持久化成功后，才会修改节点或驱逐 Pod。字段缺失表示本次请求尚未修改节点；快照写入后不会被覆盖。
 
-维护就绪后，可以由管理员执行实际检修操作。`Ready=True` 不是永久保证，发现新的待驱逐 Pod 后可能重新变为 `False`。执行影响节点的操作前应再次核验节点和相关工作负载状态。
+维护就绪后，可以由管理员执行实际检修操作。`Ready=True` 表示最近一次协调确认维护调度约束已设置，且没有需要驱逐的 Pod；它不是维护生命周期的终点，也不表示节点上没有任何 Pod 或后续不会有 Pod 进入。新 Pod 被发现后，即使能够立即驱逐，也会先发布 `Ready=False / Draining` 与待驱逐清单，再执行 Eviction；重新确认排空后恢复为 `Ready=True / MaintenanceActive`。执行影响节点的操作前应再次核验节点和相关工作负载状态。
 
 ### 5. 结束维护
 
@@ -185,7 +190,7 @@ make test
 make test-e2e
 ```
 
-E2E 测试需要 Docker、kind、kubectl 和 curl，自动创建并清理测试集群，验证节点调度隔离、准入校验、PDB 阻塞与解除后的驱逐重试，以及退出维护后的调度恢复。当前脚本使用 cert-manager v1.18.2，并将相关镜像地址替换为华为云 SWR 镜像地址；网络或镜像源不可用时需要相应调整。
+E2E 测试需要 Docker、kind、kubectl 和 curl，自动创建并清理测试集群，验证准入校验、维护就绪后直接绑定与容忍全部污点的 Pod、uncordon 和维护污点漂移修复、PDB 阻塞与解除后的驱逐重试、正常 DaemonSet 与真实 Static Pod 的豁免，以及退出维护后的调度恢复。事件响应断言使用短于一分钟兜底的超时，轻载环境中以十秒内观察并开始处理事件为测试目标，不构成生产 SLA。当前脚本使用 cert-manager v1.18.2，并将相关镜像地址替换为华为云 SWR 镜像地址；网络或镜像源不可用时需要相应调整。
 
 也可使用已构建的本地镜像：
 
@@ -210,13 +215,15 @@ test/e2e/            kind 端到端测试
 
 - 节点维护 Lease 默认位于 `node-coordination` 命名空间，可通过 `LEASE_NAMESPACE` 覆盖。需要协作的组件必须采用一致的协调协议及命名空间；不要与上游 NMO 同时管理同一集群。
 - 默认允许驱逐使用 `emptyDir` 或没有控制器管理的 Pod，可能造成数据丢失或工作负载不再重建；DaemonSet Pod 和静态 Pod 的 mirror Pod 不在正常驱逐范围内。
-- Cordon 和 `NoSchedule` 污点不等于完全隔离节点；直接绑定、容忍污点的 Pod 等仍可能出现。
+- Cordon 和 `NoSchedule` 污点不提供强制安全隔离保证；直接指定 `spec.nodeName`、Binding API 绑定、容忍全部维护污点或进入维护前已在途的调度都可能使 Pod 短暂运行。事件触发后仍通过 Eviction API 收敛，PDB 可能让这些 Pod 长时间无法驱逐。
+- 事件处理与周期性检查共用 WorkQueue；正在执行的驱逐批次不能被新事件立即中断，单批超时为五分钟，因此事件驱动降低观察延迟，但不保证实时响应。
+- 不监听 PDB；阻塞解除后由现有驱逐重试发现。不新增 Pod 准入拦截、NoExecute 或绕过 PDB 的 DELETE。
 - Webhook 不检查控制平面节点的 etcd quorum，也不提供原子性的维护请求唯一性约束。仅在隔离测试 worker 上使用。
 - 不负责实际节点升级、重启、故障修复、跨节点维护编排或生产级高可用保障。
 
 ### 升级与卸载
 
-本次直接修改 `v1beta1`，不提供历史数据迁移。升级前必须用旧控制器正常清理所有维护请求并确认节点调度状态已恢复，再停止旧控制器、更新 CRD（`make install`）并部署新控制器。不要让新旧控制器同时运行，也不要将旧维护请求交给新版接管。
+本次事件驱动改造不修改现有 `v1beta1` Status Schema，也不增加 RBAC 权限。对于仍使用历史 Status Schema 的版本，项目不提供数据迁移：必须先用旧控制器正常清理所有维护请求并确认节点调度状态已恢复，再停止旧控制器、更新 CRD（`make install`）并部署新控制器。不要让新旧控制器同时运行，也不要将历史 Schema 的维护请求交给新版接管。
 
 卸载前必须确认所有维护请求均已删除、节点调度状态符合预期：
 

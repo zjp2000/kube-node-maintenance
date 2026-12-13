@@ -12,7 +12,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,6 +31,7 @@ const (
 
 	defaultTimeout  = 2 * time.Second
 	defaultInterval = 500 * time.Millisecond
+	watchTimeout    = 10 * time.Second
 )
 
 var testLog = ctrl.Log.WithName("nmo-controllers-unit-test")
@@ -151,9 +154,14 @@ var _ = Describe("Node Maintenance", func() {
 			BeforeEach(func() {
 				nm = getTestNM("node-maintenance-cr", taintedNodeName)
 				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
-				DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed()) })
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed())
+					Eventually(func() error {
+						return k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), &v1beta1.NodeMaintenance{})
+					}, watchTimeout, defaultInterval).Should(Satisfy(apierrors.IsNotFound))
+				})
 			})
-			It("should cordon node and add proper taints", func() {
+			It("should cordon the node, repair drift and evict newly bound pods on events", func() {
 				By("Checking that the node is ready for maintenance")
 				maintenance := &v1beta1.NodeMaintenance{}
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
@@ -175,51 +183,55 @@ var _ = Describe("Node Maintenance", func() {
 				const remediationLabel = "remediation.medik8s.io/exclude-from-remediation"
 				Expect(node.Labels).NotTo(HaveKey(remediationLabel))
 
-				By("Reconciling completed maintenance renews the Lease without rewriting the node or status")
+				By("Ignoring status-only updates")
 				nodeKey, nmKey := client.ObjectKeyFromObject(node), client.ObjectKeyFromObject(nm)
-				leaseBefore, err := r.LeaseManager.GetLease(ctx, node)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(leaseBefore.Namespace).To(Equal("node-coordination"))
-				req := ctrl.Request{NamespacedName: nmKey}
-				result, err := r.Reconcile(ctx, req)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
-
-				current := &v1beta1.NodeMaintenance{}
-				Expect(k8sClient.Get(ctx, nmKey, current)).To(Succeed())
-				Expect(current.ResourceVersion).To(Equal(maintenance.ResourceVersion))
-				currentNode := &corev1.Node{}
-				Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
-				Expect(currentNode.ResourceVersion).To(Equal(node.ResourceVersion))
 				currentLease, err := r.LeaseManager.GetLease(ctx, node)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(currentLease.UID).To(Equal(leaseBefore.UID))
-				Expect(currentLease.Spec.RenewTime.After(leaseBefore.Spec.RenewTime.Time)).To(BeTrue())
+				Expect(currentLease.Namespace).To(Equal("node-coordination"))
+				meta.SetStatusCondition(&maintenance.Status.Conditions, metav1.Condition{
+					Type: "Test", Status: metav1.ConditionTrue, Reason: "StatusOnlyUpdate",
+				})
+				Expect(k8sClient.Status().Update(ctx, maintenance)).To(Succeed())
+				Consistently(func(g Gomega) {
+					latest, err := r.LeaseManager.GetLease(ctx, node)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(latest.ResourceVersion).To(Equal(currentLease.ResourceVersion))
+				}, time.Second, 100*time.Millisecond).Should(Succeed())
 
-				By("Repairing node drift, renewing a Lease due for renewal, and draining a newly bound pod")
-				latePod := getTestPod("late-pod", node.Name)
-				Expect(k8sClient.Create(ctx, latePod)).To(Succeed())
-				DeferCleanup(cleanupPod, ctx, latePod)
-				currentNode.Spec.Unschedulable = false
-				currentNode.Spec.Taints = nil
-				currentNode.Labels = map[string]string{remediationLabel: "true"}
-				Expect(k8sClient.Update(ctx, currentNode)).To(Succeed())
+				By("Repairing scheduling drift from a Node event")
 				currentLease.Spec.RenewTime = ptr.To(metav1.NewMicroTime(time.Now().Add(-3 * LeaseDuration / 4)))
 				Expect(k8sClient.Update(ctx, currentLease)).To(Succeed())
+				currentNode := node.DeepCopy()
+				currentNode.Spec.Unschedulable = false
+				currentNode.Spec.Taints = getNode(node.Name).Spec.Taints
+				currentNode.Labels = map[string]string{remediationLabel: "true"}
+				Expect(k8sClient.Update(ctx, currentNode)).To(Succeed())
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
+					g.Expect(currentNode.Spec.Unschedulable).To(BeTrue())
+					g.Expect(currentNode.Spec.Taints).To(ConsistOf(drainTaint, nodeUnschedulableTaint, getNode(node.Name).Spec.Taints[0]))
+					renewedLease, err := r.LeaseManager.GetLease(ctx, node)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(renewedLease.UID).To(Equal(currentLease.UID))
+					g.Expect(renewedLease.Spec.RenewTime.After(currentLease.Spec.RenewTime.Time)).To(BeTrue())
+				}, watchTimeout, defaultInterval).Should(Succeed())
 
-				result, err = r.Reconcile(ctx, req)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
-				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(latePod), latePod))).To(BeTrue())
-				Expect(k8sClient.Get(ctx, nmKey, current)).To(Succeed())
-				expectReady(Default, current, metav1.ConditionTrue, reasonMaintenanceActive)
-				Expect(current.Status.PendingEvictions).To(BeEmpty())
-				Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
-				Expect(currentNode.Spec.Unschedulable).To(BeTrue())
-				Expect(isTaintExist(currentNode, drainTaint.Key, drainTaint.Effect)).To(BeTrue())
-				renewedLease, err := r.LeaseManager.GetLease(ctx, node)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(renewedLease.Spec.RenewTime.After(currentLease.Spec.RenewTime.Time)).To(BeTrue())
+				By("Evicting a Pod bound to the node after maintenance became Ready")
+				latePod := getTestPod("late-pod", "")
+				Expect(k8sClient.Create(ctx, latePod)).To(Succeed())
+				DeferCleanup(cleanupPod, ctx, latePod)
+				pods := kubernetes.NewForConfigOrDie(cfg).CoreV1().Pods(latePod.Namespace)
+				Expect(pods.Bind(ctx, &corev1.Binding{
+					ObjectMeta: metav1.ObjectMeta{Name: latePod.Name, UID: latePod.UID},
+					Target:     corev1.ObjectReference{Kind: "Node", Name: node.Name},
+				}, metav1.CreateOptions{})).To(Succeed())
+				current := &v1beta1.NodeMaintenance{}
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(latePod), &corev1.Pod{})).To(Satisfy(apierrors.IsNotFound))
+					g.Expect(k8sClient.Get(ctx, nmKey, current)).To(Succeed())
+					expectReady(g, current, metav1.ConditionTrue, reasonMaintenanceActive)
+					g.Expect(current.Status.PendingEvictions).To(BeEmpty())
+				}, watchTimeout, defaultInterval).Should(Succeed())
 
 				By("Deleting the request and waiting for cleanup")
 				Expect(k8sClient.Delete(ctx, nm)).To(Succeed())
@@ -234,6 +246,35 @@ var _ = Describe("Node Maintenance", func() {
 					g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonRemovedMaintenance, utils.EventMessageRemovedMaintenance)
+			})
+
+			It("does not evict a newly bound pod while a different holder owns the Lease", func() {
+				current := &v1beta1.NodeMaintenance{}
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), current)).To(Succeed())
+				expectReady(Default, current, metav1.ConditionTrue, reasonMaintenanceActive)
+				held, err := r.LeaseManager.GetLease(ctx, nodeOne)
+				Expect(err).NotTo(HaveOccurred())
+				held.Spec.HolderIdentity = ptr.To("another-holder")
+				held.Spec.RenewTime = ptr.To(metav1.NowMicro())
+				Expect(k8sClient.Update(ctx, held)).To(Succeed())
+				DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, held))).To(Succeed()) })
+
+				latePod := getTestPod("lease-protected-pod", nodeOne.Name)
+				Expect(k8sClient.Create(ctx, latePod)).To(Succeed())
+				DeferCleanup(cleanupPod, ctx, latePod)
+				podKey := client.ObjectKeyFromObject(latePod)
+				Consistently(func(g Gomega) {
+					pod := &corev1.Pod{}
+					g.Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+					g.Expect(pod.DeletionTimestamp.IsZero()).To(BeTrue())
+				}, time.Second, 100*time.Millisecond).Should(Succeed())
+
+				By("Allowing the scheduled Lease retry to take over, without another Pod or Node event")
+				held.Spec.RenewTime = ptr.To(metav1.NewMicroTime(time.Now().Add(-2 * LeaseDuration)))
+				Expect(k8sClient.Update(ctx, held)).To(Succeed())
+				Eventually(func() error {
+					return k8sClient.Get(ctx, podKey, &corev1.Pod{})
+				}, watchTimeout, defaultInterval).Should(Satisfy(apierrors.IsNotFound))
 			})
 		})
 		When("the node was already cordoned", func() {
@@ -287,6 +328,15 @@ var _ = Describe("Node Maintenance", func() {
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)
 				verifyEvent(corev1.EventTypeWarning, utils.EventReasonMaintenanceBlocked, ready.Message)
 				verifyNoEvent(corev1.EventTypeNormal, utils.EventReasonMaintenanceReady, messageMaintenanceActive)
+
+				By("Resuming maintenance when the missing node is created")
+				node := getNode(invalidNodeName)
+				Expect(k8sClient.Create(ctx, node)).To(Succeed())
+				DeferCleanup(k8sClient.Delete, ctx, node)
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
+					expectReady(g, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
+				}, watchTimeout, defaultInterval).Should(Succeed())
 			})
 		})
 		When("nm CR is deleted and NMO finalizer is already removed", func() {
@@ -327,8 +377,14 @@ var _ = Describe("Node Maintenance", func() {
 					g.Expect(maintenance.Finalizers).To(Equal([]string{"test/blocker"}))
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 
-				By("Verifying node stays uncordoned — no rogue reconcile re-applies maintenance")
+				By("Verifying a new Pod doesn't restart maintenance while the deleted CR is still present")
+				pod := getTestPod("after-maintenance", taintedNodeName)
+				Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+				DeferCleanup(cleanupPod, ctx, pod)
 				Consistently(func(g Gomega) {
+					current := &corev1.Pod{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), current)).To(Succeed())
+					g.Expect(current.DeletionTimestamp.IsZero()).To(BeTrue())
 					node := &corev1.Node{}
 					g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, node)).To(Succeed())
 					g.Expect(node.Spec.Unschedulable).To(BeFalse())

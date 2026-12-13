@@ -32,9 +32,11 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
@@ -55,15 +57,20 @@ type NodeMaintenanceReconciler struct {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *NodeMaintenanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.NodeMaintenance{}, maintenanceNodeNameIndex, indexMaintenanceNodeName); err != nil {
+		return fmt.Errorf("index NodeMaintenance by node: %w", err)
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1beta1.NodeMaintenance{}).
-		WithEventFilter(predicate.Funcs{UpdateFunc: maintenanceUpdateRequiresReconcile}).
+		For(&v1beta1.NodeMaintenance{}, builder.WithPredicates(predicate.Funcs{UpdateFunc: maintenanceUpdateRequiresReconcile})).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToMaintenance), builder.WithPredicates(podWatchPredicate())).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeToMaintenance), builder.WithPredicates(nodeWatchPredicate())).
 		Complete(r)
 }
 
 func maintenanceUpdateRequiresReconcile(e event.UpdateEvent) bool {
 	old, current := e.ObjectOld, e.ObjectNew
-	// Don't let status writes or adding our own finalizer bypass the scheduled batch retry.
+	// Status writes and adding our own finalizer do not signal new work.
 	return old.GetGeneration() != current.GetGeneration() ||
 		!old.GetDeletionTimestamp().Equal(current.GetDeletionTimestamp()) ||
 		(controllerutil.ContainsFinalizer(old, v1beta1.NodeMaintenanceFinalizer) &&

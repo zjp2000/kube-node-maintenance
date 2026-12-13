@@ -1,6 +1,6 @@
 # kube-node-maintenance 架构设计
 
-本文介绍 NodeMaintenance Operator 当前实现的组件职责、维护生命周期、驱逐机制、Lease 协调和状态一致性边界。部署和操作方式见 [README.md](README.md)。
+本文介绍 NodeMaintenance Operator 的 **Event-driven Continuous Node Maintenance（事件驱动的持续节点维护）**：组件职责、事件入队、维护生命周期、驱逐机制、Lease 协调和状态一致性边界。部署和操作方式见 [README.md](README.md)。
 
 ## 1. 设计目标与边界
 
@@ -10,13 +10,14 @@
 | --- | --- |
 | 声明式管理 | 集群级 NodeMaintenance CR |
 | 幂等协调与恢复 | Reconcile 基于实际状态执行，关键状态持久化 |
+| 持续发现与修复 | Pod / Node Watch、Field Index 反向映射、一分钟周期性兜底 |
 | 尊重工作负载中断约束 | kubectl drain 库、Eviction API、PDB |
-| 控制单次执行规模 | 分批驱逐、Context 超时、非阻塞重试 |
+| 控制单次执行规模 | 分批驱逐、Context 超时、批次之间定时重试 |
 | 节点级操作协调 | Kubernetes Lease 与工作 Context |
 | 可观测性 | Conditions、待驱逐 Pod 列表、Events |
 | 退出维护时清理 | Finalizer、原始调度状态快照 |
 
-非目标包括实际节点升级、重启、自动故障修复、etcd quorum 校验、多节点维护编排、严格分布式互斥与生产环境安全保证。
+非目标包括实际节点升级、重启、自动故障修复、etcd quorum 校验、多节点维护编排、严格分布式互斥与强制安全隔离。本次不实现 Pod Admission Webhook、scheduler 插件、NoExecute、绕过 PDB 的 Pod DELETE 或节点级网络隔离，也不修改 XNet。
 
 ## 2. 整体架构
 
@@ -24,11 +25,15 @@
 flowchart TB
     User[用户 / 运维系统] -->|NodeMaintenance CR| API[Kubernetes API Server]
     API -->|AdmissionReview| WH
-    API -->|List / Watch| Cache
+    API -->|List / Watch NodeMaintenance / Pod / Node| Cache
     subgraph Manager[Controller Manager]
         WH[Validating Webhook]
-        Cache[Informer / Cache] --> Q[WorkQueue]
+        Cache[Informer / Cache] --> Pred[每个事件源独立 Predicate]
+        Pred --> Map[Pod / Node 按 Field Index 映射 CR]
+        Pred -->|CR 自身事件| Q[WorkQueue]
+        Map --> Q
         Q --> RC[NodeMaintenanceReconciler]
+        RC -->|定时兜底 / 批次重试| Q
         RC --> NS[Node Taint / Cordon]
         RC --> DM[DrainManager]
         RC --> LC[Lease 协调与续期]
@@ -49,6 +54,7 @@ flowchart TB
 | --- | --- | --- |
 | Controller Manager | 注册 Scheme、Controller、Webhook、健康检查和指标服务 | [cmd/main.go](cmd/main.go) |
 | NodeMaintenanceReconciler | 协调维护、清理和重试，组织各组件调用 | [nodemaintenance_controller.go](internal/controller/nodemaintenance_controller.go) |
+| Watch | 索引反向查询、事件过滤与维护请求入队 | [watch.go](internal/controller/watch.go) |
 | 节点管理 | 同步 `spec.unschedulable` 和维护污点 | [taint.go](internal/controller/taint.go)、Controller |
 | DrainManager | 获取待驱逐 Pod、排序、分批驱逐、确认结果 | [drain_manager.go](internal/controller/drain_manager.go) |
 | DrainClient | 驱逐 API discovery 的 Context 适配、禁止 DELETE 降级、捕获驱逐错误 | [drain_client.go](internal/controller/drain_client.go) |
@@ -57,7 +63,9 @@ flowchart TB
 | Status 管理 | 状态初始化、观察结果映射、Status 写入和 Events | [status.go](internal/controller/status.go) |
 | Validating Webhook | 校验创建和更新维护请求 | [nodemaintenance_webhook.go](internal/webhook/v1beta1/nodemaintenance_webhook.go) |
 
-Controller 直接 Watch `NodeMaintenance`，并未为 Node、Pod 或 PDB 注册专用的 Reconcile 事件源。Webhook 通过 Manager Client 查询资源；维护流程使用 client-go 直接读取目标 Node 和待驱逐 Pod，LeaseManager 使用独立的非缓存 Client。节点和 Pod 的后续变化主要通过 Reconcile 的定时检查发现。
+Controller 同时 Watch `NodeMaintenance`、Pod 和 Node，复用 Manager 的 Cache、Informer、Controller 和 WorkQueue。事件处理器仅过滤和入队，不修改资源、不执行 Eviction、不等待或申请 Lease。通过 Manager 缓存 Client 查询本地 Field Index；Webhook 也通过 Manager Client 查询资源。维护流程继续使用 client-go 直接读取目标 Node 和待驱逐 Pod，LeaseManager 使用独立的非缓存 Client。事件仅提示实际状态可能变化，不能作为驱逐对象或维护成功的依据。
+
+不新增 PDB Watch；阻塞解除后继续由既有 Eviction 重试及批次重试发现。生成后的 RBAC 保持不变，Pod 只有 `get/list/watch` 和 `pods/eviction:create`，没有 `pods:delete`。
 
 ## 3. API 与状态模型
 
@@ -105,7 +113,7 @@ status:
 
 ### 3.3 Ready Condition
 
-`Ready=True` 是最近一次成功协调的观测结论，不代表 CR 生命周期结束，也不是实时健康保证。`False` 表示已知尚未达到目标；`Unknown` 表示无法可靠确认。
+`Ready=True` 表示最近一次成功协调确认节点已设置维护调度约束，并且没有需要驱逐的 Pod。不代表 CR 生命周期结束、节点上没有任何 Pod、后续不会进入新 Pod 或绝对隔离。`False` 表示已知尚未达到目标；`Unknown` 表示无法可靠确认。
 
 ```mermaid
 stateDiagram-v2
@@ -125,7 +133,7 @@ stateDiagram-v2
 | `Draining` | False | 有已确认的剩余 Pod，未出现驱逐错误 |
 | `EvictionBlocked` | False | 剩余 Pod 中存在被 Eviction API 拒绝的请求（例如 PDB、限流或其他符合条件的 4xx 错误） |
 | `DrainError` | False / Unknown | 排空失败；确认仍有 Pod 时为 False，否则为 Unknown |
-| `MaintenanceActive` | True | 节点隔离成功，本轮确认待驱逐集合为空 |
+| `MaintenanceActive` | True | 节点维护调度约束已设置，本轮确认待驱逐集合为空 |
 | `NodeNotFound` | False | 确认目标节点不存在 |
 | `ReconcileError` | Unknown | 其他协调操作失败，例如 Lease API 或节点更新错误 |
 | `LeaseLost` | Unknown | Lease 续期失败，取消本轮维护操作 |
@@ -135,7 +143,8 @@ Condition 的 `observedGeneration` 记录相应 CR 代次，`lastTransitionTime`
 Status 更新遵循以下规则：
 
 - 只有 `DrainResult.PendingKnown=true` 才以本轮结果替换待驱逐列表；观测失败时保留上一轮有效清单。
-- 只有本轮确认排空完成且列表为空才能将 Ready 设为 True。
+- 只有本轮确认维护调度设置和排空完成且列表为空才能将 Ready 设为 True。
+- Ready=True 后发现新的待驱逐 Pod，复用 `onPending` 回调在执行该批次前发布 Ready=False / Draining 与清单，即使本批可以全部驱逐；Status 写入失败则中止该批次。
 - Lease 续期失败优先于本轮尚未提交的排空结果，不会据此写入新的 Ready=True。
 - Lease 竞争直接返回定时重试，保留已有 Condition（首次初始化可能已写入 Status）。因此 Ready 不能被当作 Lease 当前所有权的实时证明。
 - Status 发生变化才调用 Status 子资源更新，并使用严格字段校验，避免旧 CRD 静默丢弃新的状态字段。
@@ -144,7 +153,21 @@ Status 更新遵循以下规则：
 
 ### 4.1 触发与重试
 
-`SetupWithManager` 注册 `NodeMaintenance` 事件源。Update Predicate 允许 Generation 变化、DeletionTimestamp 变化以及本控制器 Finalizer 被移除的更新进入队列；普通 Status 更新和自身添加 Finalizer 不触发额外的即时协调，避免打乱计划中的批次重试。
+`SetupWithManager` 首先为 NodeMaintenance 的 `spec.nodeName` 注册 Field Index，然后分别注册三个事件源及其独立 Predicate，不使用 CR 专用的全局过滤器。
+
+| 事件源 | 允许入队的变化 |
+| --- | --- |
+| NodeMaintenance | Create / Delete，以及 Generation、DeletionTimestamp 或自身 Finalizer 被移除的 Update；忽略普通 Status 写入和自身添加 Finalizer |
+| Pod | 已绑定 Pod 的 Create / Delete；新旧对象至少一个已绑定时，关注 nodeName、UID、DeletionTimestamp、OwnerReferences、mirror annotation（含存在性）或是否进入/退出 Succeeded / Failed 终态的变化 |
+| Node | Create / Delete；UID、DeletionTimestamp、unschedulable，以及两个维护 NoSchedule 污点的存在性变化 |
+
+Pod 的容器状态、IP、Readiness、无关标签、Pending 到 Running，以及 Node 的 Status、容量、无关元数据和污点不会触发协调。Pod / Node 的 Generic 事件不入队。污点按 key 和 effect 匹配，与实际同步逻辑一致。Predicate 不判断 Pod 的最终驱逐资格，仍由 `drain.Helper.GetPodsForDeletion` 负责，避免重复 DaemonSet、Mirror Pod 等过滤逻辑。
+
+Pod 按 `spec.nodeName`、Node 按名称，通过缓存 Client 的 `MatchingFields{"spec.nodeName": nodeName}` 查找全部匹配的维护请求；不执行全量 CR List，也不使用 APIReader 查询本地索引。返回所有未删除 CR 的集群级 Key（Namespace 为空）。删除中的 CR 不再由这些事件入队，清理由 CR 自身事件及原有重试负责。索引查询失败只记录日志，依靠其他事件及已安排的周期检查恢复。索引不保证 CR 唯一性，也不是分布式锁。
+
+controller-runtime v0.24.1 的 `EnqueueRequestsFromMapFunc` 会对 Update 的旧、新对象分别映射，并对结果去重；测试覆盖节点发生变化时两个节点的请求均入队。WorkQueue 还会合并重复请求；同一 CR 正在协调时收到事件会标记为待处理，在当前轮次结束后再执行，不并发启动相同 CR。Informer 不保证每个事件都单独协调，Reconcile 始终重新读取实际资源。
+
+现有定时参数保持不变：
 
 | 场景 | 调度方式 |
 | --- | --- |
@@ -155,7 +178,7 @@ Status 更新遵循以下规则：
 | 其他 API 错误、Lease 续期失败、Status 更新失败 | 返回 error，由 WorkQueue 限速重试 |
 | 非删除流程确认 Node 不存在 | 记录 `NodeNotFound`，本轮不主动安排重试 |
 
-`RequeueAfter` 不会让 Worker 在重试间隔内阻塞；但单次驱逐批次仍在 Reconcile 内同步等待。上述时间为计划间隔，实际执行时间受队列、API 和控制器运行状态影响。
+`RequeueAfter` 不是冷却时间，也不会让 Worker 在重试间隔内阻塞；新的 Pod、Node 或 CR 事件可以提前触发协调，控制器自身的节点写入与 Eviction 也可能导致有限的额外幂等协调。无需精确的一秒或五秒延迟调度器。单次驱逐批次仍在 Reconcile 内同步等待，新事件不能立即中断当前批次。上述时间为计划间隔，实际执行时间受队列、API 和控制器运行状态影响。
 
 ### 4.2 核心调用关系
 
@@ -225,9 +248,9 @@ flowchart TD
 
 ### 5.2 持续维护
 
-维护请求存在期间，控制器在每轮重新申请或确认 Lease，并检查节点和待驱逐 Pod。成功排空后每分钟重新协调一次，修复调度设置偏差；如发现新的可驱逐 Pod，则在本批驱逐前发布 `Ready=False / Draining`，并写入待驱逐清单。重新确认排空后恢复为 Ready=True。
+维护请求存在期间，Pod 新绑定和 Node 调度设置漂移等事件主动触发协调，每轮仍重新申请或确认 Lease、启动续期保护并读取 Node 和待驱逐 Pod。Ready=True 不会提前结束流程。成功排空后每分钟复查，兜底处理事件合并、缓存延迟、映射失败、API 连接恢复及剩余 Pod；如发现新的可驱逐 Pod，则在本批驱逐前发布 `Ready=False / Draining` 与待驱逐清单。驱逐被拒绝时保持 False，无法可靠确认时为 Unknown，重新确认排空后恢复为 True。
 
-这不是持续的实时监视或强隔离。节点被直接绑定 Pod、出现容忍相关污点的 Pod，或者节点状态被外部组件修改时，控制器只能在后续协调中发现并处理符合条件的变化。
+直接指定 nodeName、Binding API、容忍全部维护污点以及进入维护前已在途的调度请求，仍可能使 Pod 短暂运行。PDB 可以使新 Pod 长时间无法被驱逐；Static Pod 和正常 DaemonSet Pod 默认豁免。事件驱动降低观察延迟，但不提供实时响应或强制安全隔离保证：单批超时五分钟，正在执行的批次可能延迟其他事件；本次不改造为非阻塞驱逐状态机。
 
 ### 5.3 退出维护
 
@@ -415,13 +438,15 @@ Validating Webhook 注册 CREATE / UPDATE，`failurePolicy=Fail`，不拦截 DEL
 | --- | --- |
 | 实际状态比较 | 已满足期望的 cordon、taint 和 Status 不重复写入；失败后重新协调 |
 | 原始调度快照 | 修改节点前持久化，支持重启后的恢复；不记录完整 Node 状态 |
-| Node UID 二次读取 | 检测申请 Lease 期间的节点替换；不是跨整个维护生命周期的 UID 绑定 |
+| Node UID 二次读取 | 检测申请 Lease 期间的节点替换；不持久化 Node UID，不提供跨轮次或跨 CR 生命周期的身份绑定 |
 | Optimistic Lock | Node taint / cordon Merge Patch 附带 ResourceVersion，避免直接覆盖并发修改；冲突后重试 |
 | Lease 更新版本校验 | 防止基于过期资源版本覆盖 Lease；不提供跨资源 fencing |
 | Finalizer | 清理失败时保留 CR，允许重新协调；人工强制移除会绕过保障 |
 | Status 严格校验 | 防止旧 CRD 静默丢弃快照；写入冲突或失败需要重试 |
 
 所有操作并非单个事务。节点可能已 cordon 但排空尚未完成，部分 Pod 也可能已经成功驱逐而 Status 尚未更新。设计目标是依靠持久化意图、可靠观察和重试逐步收敛，而不是执行失败时回滚所有副作用。
+
+Node Create 会重新唤醒此前记录 NodeNotFound 且没有主动重试的请求。同名 Node 重建会触发观察，但新旧 Node 不代表相同身份或调度状态；现有原始调度快照仍只属于当前 CR，无法自动为新 Node 重新采集身份和恢复基线。本次保留原有 UID 检查，不扩大身份保证。
 
 ## 9. 异常处理与恢复
 
@@ -435,7 +460,8 @@ Validating Webhook 注册 CREATE / UPDATE，`failurePolicy=Fail`，不拦截 DEL
 | Pod 清单刷新失败 | PendingKnown=false，保留上一次可靠清单；不凭空标记就绪 |
 | Node 更新冲突 | 返回错误并在后续轮次重新获取实际状态 |
 | 调度快照写入失败 | 本轮不执行节点修改或驱逐；下一轮重新读取 CR，只有仍无快照才采集并写入 |
-| 非删除流程 Node 不存在 | Ready=False / NodeNotFound；本轮不安排主动重试 |
+| 非删除流程 Node 不存在 | Ready=False / NodeNotFound；本轮不安排主动重试，Node Create 事件可重新触发 |
+| Pod / Node 事件索引查询失败 | 记录错误，不入队；依靠其他事件及已安排的周期检查恢复 |
 | 删除时 Node 不存在 | 不申请新 Lease，检查并释放自身持有的遗留 Lease |
 | 删除时清理或释放失败 | 保留 Finalizer，重新协调 |
 | 删除时无调度快照 | 不修改节点，继续清理 Lease 和 Finalizer |
@@ -456,9 +482,9 @@ Manager 提供 `/healthz` 和 `/readyz`，后者检查 webhook server 启动状�
 
 ## 11. 测试策略
 
-- 单元测试覆盖驱逐批次、Context 取消、Lease 协调、Status 状态映射等核心逻辑，测试文件位于 [internal/controller](internal/controller)。
-- envtest 测试通过 API Server 与 etcd 验证控制器及 Webhook 相关逻辑，不等同于完整 Kubernetes 集群验证。
-- kind E2E 冒烟测试验证准入拒绝、节点调度隔离、PDB 阻塞、解除阻塞后驱逐就绪以及删除维护请求后的清理和调度恢复，见 [test/e2e/smoke.sh](test/e2e/smoke.sh)。
+- 单元测试覆盖带 WithIndex 的事件映射、多 CR 与删除过滤、索引错误日志、Pod/Node Predicate、Update 旧新节点入队，以及驱逐批次、Context 取消、Lease 协调和 Status 状态映射，见 [internal/controller](internal/controller)。
+- envtest 通过 API Server 与 etcd 验证 Watch 注册、Pod Binding 与 Node 漂移触发、NodeNotFound 后创建节点恢复、Status 写入不自循环、事件仍受 Lease 保护和删除后不继续驱逐。事件断言使用十秒超时，短于一分钟兜底。envtest 没有真实 kubelet 或 scheduler，不等同于完整集群调度和驱逐验证。
+- kind E2E 验证准入拒绝、Ready 后直接绑定和容忍全部维护污点的 Pod、uncordon 与污点漂移修复、PDB 阻塞与解除、正常 DaemonSet 与真实 Static Pod 豁免，以及退出维护后的调度恢复，见 [test/e2e/smoke.sh](test/e2e/smoke.sh)。十秒事件观察目标仅用于轻载测试，不是生产 SLA。
 
 执行 `make test` 和 `make test-e2e`。现有测试用于验证核心维护路径，不构成生产环境、故障注入或规模化性能认证。
 
@@ -466,7 +492,7 @@ Manager 提供 `/healthz` 和 `/readyz`，后者检查 webhook server 启动状�
 
 | 当前设计 | 权衡与限制 |
 | --- | --- |
-| 只 Watch NodeMaintenance，周期检查 Node/Pod | 事件模型简单，但状态存在观察延迟；目标节点缺失后没有主动轮询重试 |
+| Watch CR / Pod / Node，索引映射并周期兜底 | 过滤无关更新，避免全量 CR 查询；增加 Pod/Node 缓存成本，仍可能有缓存和队列延迟，不保证实时处理每个事件 |
 | 每轮同步执行一个驱逐批次 | 限制工作规模，便于报告进度；长时间阻塞的批次会占用 Worker，稳定排序也可能让后续 Pod 长期等待 |
 | 复用 kubectl drain 库 | 减少重复实现，但继承其部分不可立即取消的重试行为 |
 | 固定的批次参数与 Lease 时长 | 实现简单，但未提供 CR 级驱逐策略或按工作负载调整并行度 |
@@ -478,6 +504,6 @@ Manager 提供 `/healthz` 和 `/readyz`，后者检查 webhook server 启动状�
 
 ## 13. 兼容性与升级边界
 
-本次直接修改 `v1beta1` Status schema，不向后兼容，也不迁移历史数据。必须先用旧控制器正常清理所有维护请求，确认节点调度状态已恢复，再停止旧控制器、运行 `make install` 更新 CRD，最后部署新控制器。不得让新旧控制器同时运行，也不要将旧维护请求交给新版接管。
+事件驱动改造保持现有 `v1beta1` Status Schema、Lease、Finalizer、调度状态恢复和 RBAC 权限，不增加依赖。对于仍使用历史 Status Schema 的版本，不提供数据迁移：必须先用旧控制器正常清理所有维护请求，确认节点调度状态已恢复，再停止旧控制器、运行 `make install` 更新 CRD，最后部署新控制器。不得让新旧控制器同时运行，也不要将历史 Schema 的维护请求交给新版接管。
 
 卸载前应清理全部维护 CR 并检查节点恢复情况，避免遗留污点、禁止调度状态或无法正常处理的 Finalizer。

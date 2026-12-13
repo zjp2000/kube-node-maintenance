@@ -55,12 +55,13 @@ kubectl wait validatingwebhookconfiguration/kube-node-maintenance-validating-web
     --for=jsonpath='{.webhooks[0].clientConfig.caBundle}' --timeout=60s
 
 kubectl uncordon "$worker"
-kubectl run pdb-workload --image=busybox:1.37 --restart=Never --labels=app=pdb-workload \
-    --overrides="{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$worker\"},\"terminationGracePeriodSeconds\":0}}" \
-    --command -- sleep 600
-kubectl wait pod/pdb-workload --for=condition=Ready --timeout=60s
-kubectl create poddisruptionbudget keep-workload --selector=app=pdb-workload --min-available=1
-kubectl wait poddisruptionbudget/keep-workload --for=jsonpath='{.status.currentHealthy}'=1 --timeout=60s
+kubectl taint node "$worker" maintenance-smoke=keep:PreferNoSchedule
+
+run_direct_pod() {
+    kubectl run "$1" --image=busybox:1.37 --restart=Never "${@:2}" \
+        --overrides="{\"spec\":{\"nodeName\":\"$worker\",\"terminationGracePeriodSeconds\":0}}" \
+        --command -- sleep 600
+}
 
 maintenance_manifest() {
     cat <<YAML
@@ -82,36 +83,114 @@ expect_rejected() {
 }
 
 resource=nodemaintenances.nodemaintenance.zjp2000.github.io/smoke
+ready() {
+    kubectl wait "$resource" --for=condition=Ready --timeout="$1"
+    test "$(kubectl get "$resource" --no-headers | awk '{print $2, $3}')" = 'True MaintenanceActive'
+    test -z "$(kubectl get "$resource" -o 'jsonpath={.status.pendingEvictions[*].name}')"
+}
 kubectl create -f <(maintenance_manifest smoke)
-kubectl wait "node/$worker" --for=jsonpath='{.spec.unschedulable}'=true --timeout=60s
-taint='{.spec.taints[?(@.key=="nodemaintenance.zjp2000.github.io/drain")].effect}'
-effect=$(kubectl get node "$worker" -o "jsonpath=$taint")
-test "$effect" = NoSchedule
+ready 60s
+drain_key=nodemaintenance.zjp2000.github.io/drain
+taint="{.spec.taints[?(@.key==\"$drain_key\")].effect}"
+other_taint='{.spec.taints[?(@.key=="maintenance-smoke")].value}'
+test "$(kubectl get node "$worker" -o "jsonpath=$taint")" = NoSchedule
 kubectl -n node-coordination get "lease/node-$worker" >/dev/null
 expect_rejected 'already exists' kubectl create --dry-run=server -f <(maintenance_manifest duplicate)
 expect_rejected "updating spec.NodeName isn't allowed" kubectl patch "$resource" --dry-run=server \
     --type=merge -p "{\"spec\":{\"nodeName\":\"$cluster-worker2\"}}"
 
-# Wait for the eviction API to reject the request, not just for the pod to be present.
-for ((i = 0; i < 30; i++)); do
+# Test each Node drift separately, well before the one-minute fallback.
+kubectl uncordon "$worker"
+kubectl wait "node/$worker" --for=jsonpath='{.spec.unschedulable}'=true --timeout=10s
+kubectl taint node "$worker" "$drain_key:NoSchedule-"
+kubectl wait "node/$worker" --for="jsonpath=$taint=NoSchedule" --timeout=10s
+test "$(kubectl get node "$worker" -o "jsonpath=$other_taint")" = keep
+
+# Start a real Static Pod on the worker and a DaemonSet restricted to that worker.
+docker exec -i "$worker" sh -c 'mkdir -p /etc/kubernetes/manifests; cat > /etc/kubernetes/maintenance-smoke.yaml; mv /etc/kubernetes/maintenance-smoke.yaml /etc/kubernetes/manifests/' <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: maintenance-static
+  namespace: default
+spec:
+  containers:
+    - name: sleep
+      image: busybox:1.37
+      command: [sleep, "600"]
+YAML
+kubectl create -f - <<YAML
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: maintenance-daemon
+spec:
+  selector:
+    matchLabels: {app: maintenance-daemon}
+  template:
+    metadata:
+      labels: {app: maintenance-daemon}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: $worker}
+      tolerations: [{operator: Exists}]
+      containers:
+        - name: sleep
+          image: busybox:1.37
+          command: [sleep, "600"]
+YAML
+kubectl rollout status daemonset/maintenance-daemon --timeout=60s
+mirror="pod/maintenance-static-$worker"
+kubectl wait "$mirror" --for=condition=Ready --timeout=60s
+kubectl wait "$mirror" --for='jsonpath={.metadata.annotations.kubernetes\.io/config\.mirror}' --timeout=10s
+mirror_uid=$(kubectl get "$mirror" -o 'jsonpath={.metadata.uid}')
+daemon_uid=$(kubectl get pod -l app=maintenance-daemon -o 'jsonpath={.items[0].metadata.uid}')
+
+run_direct_pod late-direct
+kubectl wait pod/late-direct --for=delete --timeout=10s
+ready 10s
+
+# Hold the evicted tolerant pod until the PDB workload is Ready. Otherwise the
+# PDB test races eviction of a Pending pod, which can bypass PDB checks.
+kubectl run late-tolerant --image=busybox:1.37 --restart=Never \
+    --overrides="{\"metadata\":{\"finalizers\":[\"smoke.test/hold\"]},\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$worker\"},\"tolerations\":[{\"operator\":\"Exists\"}],\"terminationGracePeriodSeconds\":0}}" \
+    --command -- sleep 600
+kubectl wait pod/late-tolerant --for="jsonpath={.spec.nodeName}=$worker" --timeout=30s
+kubectl wait pod/late-tolerant --for=jsonpath='{.metadata.deletionTimestamp}' --timeout=10s
+kubectl wait "$resource" --for=condition=Ready=false --timeout=10s
+kubectl create poddisruptionbudget keep-workload --selector=app=pdb-workload --min-available=1
+run_direct_pod pdb-workload --labels=app=pdb-workload
+kubectl wait pod/pdb-workload --for=condition=Ready --timeout=60s
+kubectl wait poddisruptionbudget/keep-workload --for=jsonpath='{.status.currentHealthy}'=1 --timeout=60s
+kubectl wait poddisruptionbudget/keep-workload --for=jsonpath='{.status.disruptionsAllowed}'=0 --timeout=10s
+kubectl patch pod/late-tolerant --type=merge -p '{"metadata":{"finalizers":[]}}'
+kubectl wait pod/late-tolerant --for=delete --timeout=10s
+
+# Verify a real Eviction API denial, no DELETE fallback, and a pending inventory.
+kubectl wait "$resource" --for=jsonpath='{.status.pendingEvictions[0].name}'=pdb-workload --timeout=10s
+for ((i = 0; i < 10; i++)); do
     logs=$(kubectl -n "$ns" logs "$manager" --since=2m)
     [[ $logs == *'would violate the pod'* ]] && break
     sleep 1
 done
-test "$i" -lt 30
-kubectl get pod pdb-workload >/dev/null
-pending=$(kubectl get "$resource" -o 'jsonpath={.status.pendingEvictions[0].namespace}/{.status.pendingEvictions[0].name}')
-test "$pending" = default/pdb-workload
+test "$i" -lt 10
+kubectl wait "$resource" --for=condition=Ready=false --timeout=10s
+test -z "$(kubectl get pod pdb-workload -o 'jsonpath={.metadata.deletionTimestamp}')"
 kubectl delete poddisruptionbudget keep-workload
-kubectl wait "$resource" --for=condition=Ready --timeout=90s
-test "$(kubectl get "$resource" --no-headers | awk '{print $2, $3}')" = 'True MaintenanceActive'
-test -z "$(kubectl get "$resource" -o 'jsonpath={.status.pendingEvictions[*].name}')"
-pod=$(kubectl get pod pdb-workload --ignore-not-found -o name)
-test -z "$pod"
+kubectl wait pod/pdb-workload --for=delete --timeout=30s
+ready 10s
+test "$(kubectl get "$mirror" -o 'jsonpath={.metadata.uid}')" = "$mirror_uid"
+test "$(kubectl get pod -l app=maintenance-daemon -o 'jsonpath={.items[0].metadata.uid}')" = "$daemon_uid"
 
 kubectl delete "$resource" --timeout=90s
 unschedulable=$(kubectl get node "$worker" -o jsonpath='{.spec.unschedulable}')
 effect=$(kubectl get node "$worker" -o "jsonpath=$taint")
 test "$unschedulable" != true
 test -z "$effect"
+test "$(kubectl get node "$worker" -o "jsonpath=$other_taint")" = keep
+kubectl run after-maintenance --image=busybox:1.37 --restart=Never \
+    --overrides="{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$worker\"}}}" \
+    --command -- sleep 600
+kubectl wait pod/after-maintenance --for=condition=Ready --timeout=60s
+sleep 2
+test -z "$(kubectl get pod after-maintenance -o 'jsonpath={.metadata.deletionTimestamp}')"
 echo 'NodeMaintenance smoke test passed'

@@ -110,6 +110,70 @@ func TestReconcilePersistsDrainBatchStatus(t *testing.T) {
 	check(metav1.ConditionTrue, reasonMaintenanceActive, nil, messageMaintenanceActive)
 }
 
+func TestReconcilePublishesNewPodBeforeImmediateEviction(t *testing.T) {
+	for _, failStatus := range []bool{false, true} {
+		t.Run(fmt.Sprintf("status-write-fails=%t", failStatus), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			nm, node := leaseTestObjects(false)
+			nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
+			nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
+			setReadyCondition(nm, metav1.ConditionTrue, reasonMaintenanceActive, messageMaintenanceActive)
+			statusErr := errors.New("cannot publish new pending Pods")
+			lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error { return nil }}
+			r := newLeaseTestReconciler(t, lm, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if failStatus && readyCondition(&obj.(*v1beta1.NodeMaintenance).Status).Reason == reasonDraining {
+						return statusErr
+					}
+					return cl.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			}, nm, node)
+			server := newDrainTestServer(drainTestPods(node.Name, 1)...)
+			base := r.MgrConfig.Transport
+			r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
+				if strings.HasPrefix(req.URL.Path, "/api/v1/nodes/") {
+					return base.RoundTrip(req)
+				}
+				return server.roundTrip(req)
+			})
+			evictions := 0
+			server.evict = func(req *http.Request, name string) error {
+				evictions++
+				if failStatus {
+					t.Error("eviction attempted after pending status write failed")
+				}
+				current := &v1beta1.NodeMaintenance{}
+				if err := r.Get(req.Context(), client.ObjectKeyFromObject(nm), current); err != nil {
+					return err
+				}
+				ready := readyCondition(&current.Status)
+				if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != reasonDraining ||
+					!slices.Equal(current.Status.PendingEvictions, testPodRefs(name)) {
+					t.Errorf("new pending Pod must be published before eviction: %+v", current.Status)
+				}
+				return server.removePod(req.Context(), name)
+			}
+
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)})
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(nm), nm)).To(Succeed())
+			g.Expect(nm.Status.PendingEvictions).To(BeEmpty())
+			if failStatus {
+				g.Expect(errors.Is(err, statusErr)).To(BeTrue())
+				g.Expect(result).To(Equal(ctrl.Result{}))
+				g.Expect(evictions).To(BeZero())
+				g.Expect(server.lists.Load()).To(Equal(int32(1)))
+				expectReady(g, nm, metav1.ConditionUnknown, reasonReconcileError)
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
+				g.Expect(evictions).To(Equal(1))
+				expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
+			}
+		})
+	}
+}
+
 func TestReconcileReportsEvictionRejections(t *testing.T) {
 	for _, rejection := range []string{"PDB blocks eviction", "API server rate limit"} {
 		t.Run(rejection, func(t *testing.T) {
