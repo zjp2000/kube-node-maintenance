@@ -82,20 +82,30 @@ expect_rejected() {
     fi
 }
 
-resource=nodemaintenances.nodemaintenance.zjp2000.github.io/smoke
+resource="nodemaintenances.nodemaintenance.zjp2000.github.io/$worker"
 ready() {
     kubectl wait "$resource" --for=condition=Ready --timeout="$1"
     test "$(kubectl get "$resource" --no-headers | awk '{print $2, $3}')" = 'True MaintenanceActive'
     test -z "$(kubectl get "$resource" -o 'jsonpath={.status.pendingEvictions[*].name}')"
 }
-kubectl create -f <(maintenance_manifest smoke)
+# Deployment readiness and CA injection do not guarantee the Service routes yet.
+webhook_deadline=$((SECONDS + 30))
+until admission=$(kubectl --request-timeout=5s create --dry-run=server -f <(maintenance_manifest "$worker") 2>&1); do
+    if (( SECONDS >= webhook_deadline )); then
+        printf 'Webhook did not become ready: %s\n' "$admission" >&2
+        exit 1
+    fi
+    sleep 1
+done
+kubectl create -f <(maintenance_manifest "$worker")
 ready 60s
 drain_key=nodemaintenance.zjp2000.github.io/drain
 taint="{.spec.taints[?(@.key==\"$drain_key\")].effect}"
 other_taint='{.spec.taints[?(@.key=="maintenance-smoke")].value}'
 test "$(kubectl get node "$worker" -o "jsonpath=$taint")" = NoSchedule
 kubectl -n node-coordination get "lease/node-$worker" >/dev/null
-expect_rejected 'already exists' kubectl create --dry-run=server -f <(maintenance_manifest duplicate)
+expect_rejected 'metadata.name must equal spec.nodeName' kubectl create --dry-run=server -f <(maintenance_manifest duplicate)
+expect_rejected 'already exists' kubectl create -f <(maintenance_manifest "$worker")
 expect_rejected "updating spec.NodeName isn't allowed" kubectl patch "$resource" --dry-run=server \
     --type=merge -p "{\"spec\":{\"nodeName\":\"$cluster-worker2\"}}"
 

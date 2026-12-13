@@ -476,7 +476,7 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 func leaseTestObjects(deleting bool) (*v1beta1.NodeMaintenance, *corev1.Node) {
 	node := getNode("node")
 	node.UID = "node-uid"
-	nm := getTestNM("maintenance", node.Name)
+	nm := getTestNM(node.Name)
 	setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
 	if deleting {
 		nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}

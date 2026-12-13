@@ -58,10 +58,6 @@ type NodeMaintenanceReconciler struct {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *NodeMaintenanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.NodeMaintenance{}, maintenanceNodeNameIndex, indexMaintenanceNodeName); err != nil {
-		return fmt.Errorf("index NodeMaintenance by node: %w", err)
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1beta1.NodeMaintenance{}, builder.WithPredicates(predicate.Funcs{UpdateFunc: maintenanceUpdateRequiresReconcile})).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToMaintenance), builder.WithPredicates(podWatchPredicate())).

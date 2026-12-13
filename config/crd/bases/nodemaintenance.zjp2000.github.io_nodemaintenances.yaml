@@ -26,7 +26,8 @@ spec:
     name: v1beta1
     schema:
       openAPIV3Schema:
-        description: NodeMaintenance is the Schema for the nodemaintenances API
+        description: NodeMaintenance requests maintenance for a node with the same
+          name.
         properties:
           apiVersion:
             description: |-
@@ -49,7 +50,10 @@ spec:
             description: NodeMaintenanceSpec defines the desired state of NodeMaintenance
             properties:
               nodeName:
-                description: Node name to apply maintenance on/off
+                description: |-
+                  NodeName identifies the target node.
+                  It must equal metadata.name and is immutable.
+                minLength: 1
                 type: string
               reason:
                 description: Reason for maintenance

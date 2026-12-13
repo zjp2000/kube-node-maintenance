@@ -6,6 +6,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -15,33 +16,22 @@ import (
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 )
 
-const maintenanceNodeNameIndex = "spec.nodeName"
-
-func indexMaintenanceNodeName(obj client.Object) []string {
-	if nodeName := obj.(*v1beta1.NodeMaintenance).Spec.NodeName; nodeName != "" {
-		return []string{nodeName}
-	}
-	return nil
-}
-
 func (r *NodeMaintenanceReconciler) requestsForNode(ctx context.Context, nodeName string) []reconcile.Request {
 	if nodeName == "" {
 		return nil
 	}
-	var list v1beta1.NodeMaintenanceList
-	if err := r.List(ctx, &list, client.MatchingFields{maintenanceNodeNameIndex: nodeName}); err != nil {
-		log.FromContext(ctx).Error(err, "List NodeMaintenance by node", "node", nodeName)
+	var nm v1beta1.NodeMaintenance
+	if err := r.Get(ctx, client.ObjectKey{Name: nodeName}, &nm); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.FromContext(ctx).Error(err, "Get NodeMaintenance by node", "node", nodeName)
+		}
 		return nil
 	}
 
-	var requests []reconcile.Request
-	for i := range list.Items {
-		nm := &list.Items[i]
-		if nm.DeletionTimestamp.IsZero() {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(nm)})
-		}
+	if !nm.DeletionTimestamp.IsZero() {
+		return nil
 	}
-	return requests
+	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(&nm)}}
 }
 
 func (r *NodeMaintenanceReconciler) mapPodToMaintenance(ctx context.Context, obj client.Object) []reconcile.Request {

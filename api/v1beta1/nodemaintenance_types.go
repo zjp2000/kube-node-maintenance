@@ -48,7 +48,9 @@ type NodeMaintenanceSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
 
-	// Node name to apply maintenance on/off
+	// NodeName identifies the target node.
+	// It must equal metadata.name and is immutable.
+	// +kubebuilder:validation:MinLength=1
 	NodeName string `json:"nodeName"`
 	// Reason for maintenance
 	Reason string `json:"reason,omitempty"`
@@ -86,7 +88,7 @@ type NodeMaintenanceStatus struct {
 //+kubebuilder:printcolumn:name="Ready",type=string,JSONPath=".status.conditions[?(@.type==\"Ready\")].status"
 //+kubebuilder:printcolumn:name="Reason",type=string,JSONPath=".status.conditions[?(@.type==\"Ready\")].reason"
 
-// NodeMaintenance is the Schema for the nodemaintenances API
+// NodeMaintenance requests maintenance for a node with the same name.
 type NodeMaintenance struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

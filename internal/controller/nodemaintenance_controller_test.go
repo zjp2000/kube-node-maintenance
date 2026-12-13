@@ -66,7 +66,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(k8sClient.Create(ctx, podTwo)).To(Succeed())
 				DeferCleanup(cleanupPod, ctx, podOne)
 				DeferCleanup(cleanupPod, ctx, podTwo)
-				nm = getTestNM("node-maintenance-cr-initMaintenanceStatus", taintedNodeName)
+				nm = getTestNM(taintedNodeName)
 			})
 			It("initializes the pending inventory and Ready condition", func() {
 				nm.Generation = 1
@@ -152,7 +152,7 @@ var _ = Describe("Node Maintenance", func() {
 
 		When("nm CR is valid", func() {
 			BeforeEach(func() {
-				nm = getTestNM("node-maintenance-cr", taintedNodeName)
+				nm = getTestNM(taintedNodeName)
 				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
 				DeferCleanup(func() {
 					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed())
@@ -283,7 +283,7 @@ var _ = Describe("Node Maintenance", func() {
 				nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, nodeUnschedulableTaint)
 				Expect(k8sClient.Update(ctx, nodeOne)).To(Succeed())
 
-				nm = getTestNM("node-maintenance-precordoned", taintedNodeName)
+				nm = getTestNM(taintedNodeName)
 				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
 				DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed()) })
 			})
@@ -313,7 +313,7 @@ var _ = Describe("Node Maintenance", func() {
 		})
 		When("nm CR is invalid for a missing node", func() {
 			BeforeEach(func() {
-				nm = getTestNM("non-existing-node-cr", invalidNodeName)
+				nm = getTestNM(invalidNodeName)
 				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
 				DeferCleanup(k8sClient.Delete, ctx, nm)
 			})
@@ -341,7 +341,7 @@ var _ = Describe("Node Maintenance", func() {
 		})
 		When("nm CR is deleted and NMO finalizer is already removed", func() {
 			BeforeEach(func() {
-				nm = getTestNM("node-maintenance-cr-deletion-no-finalizer", taintedNodeName)
+				nm = getTestNM(taintedNodeName)
 				// Add a blocker finalizer to keep the NM alive after NMO removes its own
 				// finalizer during deletion. This forces repeated reconciles in the
 				// "deleting + no NMO finalizer" state — the exact edge case where the old
@@ -476,10 +476,10 @@ func cleanupPod(ctx context.Context, pod *corev1.Pod) {
 	}
 }
 
-func getTestNM(crName, nodeName string) *v1beta1.NodeMaintenance {
+func getTestNM(nodeName string) *v1beta1.NodeMaintenance {
 	return &v1beta1.NodeMaintenance{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: crName,
+			Name: nodeName,
 		},
 		Spec: v1beta1.NodeMaintenanceSpec{
 			NodeName: nodeName,

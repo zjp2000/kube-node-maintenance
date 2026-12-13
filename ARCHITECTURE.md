@@ -15,8 +15,9 @@ flowchart TB
         WH[Validating Webhook]
         Cache[Informer / Cache] --> Pred[Predicate]
         Pred -->|CR 自身事件| Q[WorkQueue]
-        Pred -->|Pod / Node 事件| Index[Field Index / CR 映射]
-        Index --> Q
+        Pred -->|Pod / Node 事件| Mapper[Event Mapper]
+        Mapper -->|按节点名 Get CR| Cache
+        Mapper --> Q
         Q --> RC[NodeMaintenanceReconciler]
         RC -->|定时重试 / 复查| Q
         RC --> NM[节点调度状态管理]
@@ -25,7 +26,7 @@ flowchart TB
         RC --> ST[Status / Finalizer / Events]
         DM --> DC[DrainClient / kubectl drain]
     end
-    WH -->|查询 Node / CR| Cache
+    WH -->|APIReader / Node Get| API
     NM -->|Node Patch| API
     DC -->|Pod List / Eviction| API
     LM -->|Lease API| API
@@ -36,15 +37,17 @@ flowchart TB
 | --- | --- | --- |
 | Controller Manager | 注册 Controller、Webhook、Scheme 及运行服务 | [cmd/main.go](cmd/main.go) |
 | Reconciler | 协调维护生命周期、节点状态与清理 | [nodemaintenance_controller.go](internal/controller/nodemaintenance_controller.go) |
-| Watch | 事件过滤与维护请求反向映射 | [watch.go](internal/controller/watch.go) |
+| Watch | 事件过滤与按节点名映射维护请求 | [watch.go](internal/controller/watch.go) |
 | DrainManager / DrainClient | 分批驱逐、Context 适配、结果确认与错误观测 | [drain_manager.go](internal/controller/drain_manager.go)、[drain_client.go](internal/controller/drain_client.go) |
 | Lease 协调 | 申请、续期、取消与释放 | [lease.go](internal/controller/lease.go)、[pkg/lease](pkg/lease) |
 | Status 管理 | 维护前快照、观测结果与状态同步 | [status.go](internal/controller/status.go) |
-| Validating Webhook | 校验节点存在性、重复维护请求及目标节点不可变性 | [internal/webhook/v1beta1](internal/webhook/v1beta1) |
+| Validating Webhook | 校验名称一致、创建时目标节点存在及目标节点不可变 | [internal/webhook/v1beta1](internal/webhook/v1beta1) |
 
 Controller 通过 Manager Cache 获取 CR 及完成事件映射；维护流程使用 client-go 直接读取目标 Node 和待驱逐 Pod，LeaseManager 使用独立的非缓存 Client。事件仅用于提示状态可能发生变化，实际维护操作以重新读取的资源状态为依据。
 
-Webhook 校验 CREATE / UPDATE 请求，不拦截 DELETE。创建时检查节点存在且未发现同节点维护请求，更新时禁止修改 `spec.nodeName`。该检查不是原子性的唯一性约束。
+Webhook 校验 CREATE / UPDATE 请求，不拦截 DELETE。创建时先校验 `spec.nodeName` 非空且等于 `metadata.name`，再通过 `APIReader` 携带准入请求的 Context 直接向 API Server 查询 Node。更新时检查名称约束并禁止修改 `spec.nodeName`，不查询 Node，因此即使节点已删除，仍可更新 CR 或清理 Finalizer。
+
+CR 的唯一性由 API Server 保证，而不是由 Webhook 查询其他 CR 保证：同一节点的并发创建使用同一资源名称，最多一个成功，其他请求返回 `AlreadyExists`。Finalizer 尚未清理时，删除中的 CR 仍占用该名称。
 
 ## 2. API 与状态模型
 
@@ -54,7 +57,7 @@ Webhook 校验 CREATE / UPDATE 请求，不拦截 DELETE。创建时检查节点
 
 | 字段 | 含义 |
 | --- | --- |
-| `spec.nodeName` | 目标节点，创建后不可修改 |
+| `spec.nodeName` | 目标节点，必须等于 `metadata.name`，创建后不可修改 |
 | `spec.reason` | 可选的维护原因 |
 
 ### 2.2 Status
@@ -116,7 +119,7 @@ Controller 监听三个资源，各自使用独立 Predicate 过滤无关事件�
 
 普通 CR Status 更新、Pod Readiness 变化、Node Status 更新等无关变化不会触发协调，减少自循环和无效 Reconcile。
 
-通过 `spec.nodeName` Field Index 建立节点到维护 CR 的反向索引，Pod / Node 事件按节点名称查询相关 CR 并入队，而不是遍历所有维护请求。删除中的 CR 不再通过 Pod / Node 事件入队；其清理由 CR 事件及重试负责。
+Pod / Node 事件通过 Manager Cache 按节点名直接 Get 同名维护 CR，使用资源主键，不遍历维护请求。CR 不存在或正在删除时不入队；删除流程仍由 CR 自身事件及重试推进。缓存可能暂时查不到刚创建的 CR，但 Controller 也监听 CR 自身的 CREATE 事件。
 
 事件处理器只负责过滤和入队，不执行驱逐或申请 Lease。Pod 是否需要驱逐仍由 kubectl drain 的过滤逻辑决定。
 
@@ -303,7 +306,10 @@ sequenceDiagram
 | 原始调度快照 + Finalizer | 支持控制器重启后的清理，但不保存完整 Node 状态或外部维护意图；强制移除 Finalizer 会绕过清理 |
 | Node UID 校验 | 检测申请 Lease 期间节点替换；不持久化 UID，同名节点跨轮次重建时不能保证恢复基线仍适用 |
 | 乐观锁 / Lease 删除前置条件 | 避免基于过期版本覆盖或误删资源，不提供跨资源事务 |
-| Webhook + 节点 Lease | 读取后校验和固定 HolderIdentity 无法保证 CR 原子唯一性；缺少 fencing token，不是严格分布式互斥 |
+| CR 名称约束 + API Server | 正常准入条件下，每个节点名最多对应一个维护 CR，不等于节点操作互斥 |
+| Webhook APIReader | 不依赖本地 Informer Cache；Node 存在性校验与 CR 创建不是跨资源事务，Node 仍可能在校验后被删除 |
+| Controller Cache Get | 按主键查找维护 CR，缓存具有最终一致性 |
+| 节点 Lease | 协调遵循同一协议的组件，不约束外部操作，也不提供严格分布式互斥 |
 | 事件驱动 + 定期复查 | 提高发现状态变化的效率，但受缓存、队列和同步驱逐批次影响，不保证实时响应 |
 | 分批驱逐 + Eviction API | 控制单批规模，遵守 PDB；PDB 可能长期阻塞驱逐，不保证维护一定完成或应用始终可用 |
 
@@ -314,7 +320,7 @@ sequenceDiagram
 | 层级 | 验证内容 |
 | --- | --- |
 | 单元测试 | Predicate、事件映射、驱逐结果、Status、Lease 与 Context 取消 |
-| envtest | API Server / etcd 环境中的 Watch、Binding、节点漂移、状态更新及删除流程 |
+| envtest | API Server / etcd 环境中的准入与并发创建唯一性、Watch、Binding、节点漂移、状态更新及删除流程 |
 | kind E2E | 真实集群中的维护生命周期、PDB 阻塞与恢复、Pod 驱逐豁免、准入校验与节点恢复 |
 
-测试入口：`make test`、`make test-e2e`。相关代码见 [internal/controller](internal/controller) 和 [test/e2e](test/e2e)。envtest 不包含真实 kubelet 和 scheduler；现有测试不构成生产级可用性或性能认证。
+测试入口：`make test`、`make test-e2e`。相关代码见 [internal/controller](internal/controller)、[internal/webhook/v1beta1](internal/webhook/v1beta1) 和 [test/e2e](test/e2e)。envtest 不包含真实 kubelet 和 scheduler；现有测试不构成生产级可用性或性能认证。

@@ -20,6 +20,7 @@ package v1beta1
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -34,7 +35,8 @@ import (
 
 const (
 	errorNodeNotExists           = "invalid nodeName, no node with name %s found"
-	errorNodeMaintenanceExists   = "invalid nodeName, a NodeMaintenance for node %s already exists"
+	errorNodeNameMismatch        = "metadata.name must equal spec.nodeName"
+	errorNodeNameRequired        = "spec.nodeName must not be empty"
 	errorNodeNameUpdateForbidden = "updating spec.NodeName isn't allowed"
 )
 
@@ -45,7 +47,7 @@ var nodemaintenancelog = logf.Log.WithName("nodemaintenance-resource")
 
 func SetupNodeMaintenanceWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &nodemaintenancev1beta1.NodeMaintenance{}).
-		WithValidator(&nodeMaintenanceValidator{client: mgr.GetClient()}).
+		WithValidator(&nodeMaintenanceValidator{apiReader: mgr.GetAPIReader()}).
 		Complete()
 }
 
@@ -53,39 +55,26 @@ func SetupNodeMaintenanceWebhookWithManager(mgr ctrl.Manager) error {
 //+kubebuilder:webhook:path=/validate-nodemaintenance-zjp2000-github-io-v1beta1-nodemaintenance,mutating=false,failurePolicy=fail,sideEffects=None,groups=nodemaintenance.zjp2000.github.io,resources=nodemaintenances,verbs=create;update,versions=v1beta1,name=vnodemaintenance.zjp2000.github.io,admissionReviewVersions=v1
 
 type nodeMaintenanceValidator struct {
-	client client.Client
+	apiReader client.Reader
 }
 
 var _ admission.Validator[*nodemaintenancev1beta1.NodeMaintenance] = &nodeMaintenanceValidator{}
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
-func (v *nodeMaintenanceValidator) ValidateCreate(_ context.Context, nm *nodemaintenancev1beta1.NodeMaintenance) (admission.Warnings, error) {
-	nodemaintenancelog.Info("validate create", "name", nm.Name)
-
-	// Validate that node with given name exists
-	nodeName := nm.Spec.NodeName
-	if err := v.validateNodeExists(nodeName); err != nil {
-		nodemaintenancelog.Info("validation failed ", "nmName", nm.Name, "nodeName", nodeName, "error", err)
+func (v *nodeMaintenanceValidator) ValidateCreate(ctx context.Context, nm *nodemaintenancev1beta1.NodeMaintenance) (admission.Warnings, error) {
+	nodemaintenancelog.Info("validate create", "name", nm.Name, "nodeName", nm.Spec.NodeName)
+	if err := validateMaintenanceIdentity(nm); err != nil {
 		return nil, err
 	}
-
-	// Validate that no NodeMaintenance for given node exists yet
-	if err := v.validateNoNodeMaintenanceExists(nodeName); err != nil {
-		nodemaintenancelog.Info("validation failed", "nmName", nm.Name, "nodeName", nodeName, "error", err)
-		return nil, err
-	}
-
-	return nil, nil
+	return nil, v.validateNodeExists(ctx, nm.Spec.NodeName)
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
 func (v *nodeMaintenanceValidator) ValidateUpdate(_ context.Context, nmOld, nmNew *nodemaintenancev1beta1.NodeMaintenance) (admission.Warnings, error) {
-	// Validate that node name didn't change
 	if nmNew.Spec.NodeName != nmOld.Spec.NodeName {
-		nodemaintenancelog.Info("validation failed", "error", errorNodeNameUpdateForbidden)
-		return nil, fmt.Errorf(errorNodeNameUpdateForbidden)
+		return nil, errors.New(errorNodeNameUpdateForbidden)
 	}
-	return nil, nil
+	return nil, validateMaintenanceIdentity(nmNew)
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
@@ -94,27 +83,23 @@ func (v *nodeMaintenanceValidator) ValidateDelete(_ context.Context, nm *nodemai
 	return nil, nil
 }
 
-func (v *nodeMaintenanceValidator) validateNodeExists(nodeName string) error {
-	if err := v.client.Get(context.TODO(), client.ObjectKey{Name: nodeName}, &corev1.Node{}); err != nil {
-		if apierrors.IsNotFound(err) {
-			return fmt.Errorf(errorNodeNotExists, nodeName)
-		}
-		return fmt.Errorf("could not get node for validating spec.NodeName, please try again: %w", err)
+func validateMaintenanceIdentity(nm *nodemaintenancev1beta1.NodeMaintenance) error {
+	if nm.Spec.NodeName == "" {
+		return errors.New(errorNodeNameRequired)
+	}
+	if nm.Name != nm.Spec.NodeName {
+		return fmt.Errorf("%s: name=%q, nodeName=%q", errorNodeNameMismatch, nm.Name, nm.Spec.NodeName)
 	}
 	return nil
 }
 
-func (v *nodeMaintenanceValidator) validateNoNodeMaintenanceExists(nodeName string) error {
-	var nodeMaintenances nodemaintenancev1beta1.NodeMaintenanceList
-	if err := v.client.List(context.TODO(), &nodeMaintenances, &client.ListOptions{}); err != nil {
-		return fmt.Errorf("could not list NodeMaintenances for validating spec.NodeName, please try again: %v", err)
-	}
-
-	for _, nm := range nodeMaintenances.Items {
-		if nm.Spec.NodeName == nodeName {
-			return fmt.Errorf(errorNodeMaintenanceExists, nodeName)
+func (v *nodeMaintenanceValidator) validateNodeExists(ctx context.Context, nodeName string) error {
+	var node corev1.Node
+	if err := v.apiReader.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf(errorNodeNotExists, nodeName)
 		}
+		return fmt.Errorf("could not get node %q for validation: %w", nodeName, err)
 	}
-
 	return nil
 }

@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/go-logr/logr/funcr"
@@ -12,6 +14,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -20,63 +23,86 @@ import (
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 )
 
-func TestWatchMapsNodeAndPodsByIndex(t *testing.T) {
+func TestWatchMapsNodeAndPodsByName(t *testing.T) {
 	g := NewWithT(t)
 	scheme := runtime.NewScheme()
 	g.Expect(v1beta1.AddToScheme(scheme)).To(Succeed())
 	ctx := t.Context()
 	node, other := getNode("node-one"), getNode("node-two")
-	first := getTestNM("first", node.Name)
-	second := getTestNM("second", node.Name)
-	third := getTestNM("third", other.Name)
-	deleting := getTestNM("deleting", node.Name)
+	first, second := getTestNM(node.Name), getTestNM(other.Name)
+	deleting := getTestNM("node-deleting")
 	deleting.DeletionTimestamp = ptr.To(metav1.Now())
 	deleting.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
-	g.Expect(indexMaintenanceNodeName(getTestNM("empty", ""))).To(BeEmpty())
 	r := &NodeMaintenanceReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).
-		WithIndex(&v1beta1.NodeMaintenance{}, maintenanceNodeNameIndex, indexMaintenanceNodeName).
-		WithObjects(first, second, third, deleting).Build()}
-	request := func(nm *v1beta1.NodeMaintenance) reconcile.Request {
-		return reconcile.Request{NamespacedName: client.ObjectKey{Name: nm.Name}}
-	}
+		WithObjects(first, second, deleting).Build()}
+	req1 := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(first)}
+	req2 := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(second)}
 	pod := getTestPod("pod", node.Name)
 	g.Expect(r.mapPodToMaintenance(ctx, getTestPod("unbound", ""))).To(BeEmpty())
 	g.Expect(r.mapPodToMaintenance(ctx, getTestPod("unrelated", "no-maintenance"))).To(BeEmpty())
+	g.Expect(r.mapNodeToMaintenance(ctx, getNode("no-maintenance"))).To(BeEmpty())
+	g.Expect(r.mapPodToMaintenance(ctx, getTestPod("terminating-maintenance", deleting.Name))).To(BeEmpty())
+	g.Expect(r.mapNodeToMaintenance(ctx, getNode(deleting.Name))).To(BeEmpty())
 	g.Expect(r.mapPodToMaintenance(ctx, node)).To(BeEmpty())
 	g.Expect(r.mapNodeToMaintenance(ctx, pod)).To(BeEmpty())
-	g.Expect(r.mapPodToMaintenance(ctx, pod)).To(ConsistOf(request(first), request(second)))
-	g.Expect(r.mapNodeToMaintenance(ctx, other)).To(ConsistOf(request(third)))
+	g.Expect(r.mapPodToMaintenance(ctx, pod)).To(Equal([]reconcile.Request{req1}))
+	g.Expect(r.mapNodeToMaintenance(ctx, other)).To(Equal([]reconcile.Request{req2}))
 
-	updated := pod.DeepCopy()
-	updated.Spec.NodeName = other.Name
-	update := event.UpdateEvent{ObjectOld: pod, ObjectNew: updated}
-	g.Expect(podWatchPredicate().Update(update)).To(BeTrue())
+	// Exercise how the handler maps the old and new objects, not Pod binding rules.
+	moved := pod.DeepCopy()
+	moved.Spec.NodeName = other.Name
+	sameNode := pod.DeepCopy()
+	sameNode.Status.Phase = corev1.PodSucceeded
+
 	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
 	t.Cleanup(q.ShutDown)
 	mapper := handler.EnqueueRequestsFromMapFunc(r.mapPodToMaintenance)
-	mapper.Update(ctx, update, q)
-	g.Expect(q.Len()).To(Equal(3))
-	var queued []reconcile.Request
-	for q.Len() > 0 {
-		req, _ := q.Get()
-		queued = append(queued, req)
-		q.Done(req)
+	for _, tc := range []struct {
+		pod  *corev1.Pod
+		want []reconcile.Request
+	}{
+		{moved, []reconcile.Request{req1, req2}},
+		{sameNode, []reconcile.Request{req1}},
+	} {
+		update := event.UpdateEvent{ObjectOld: pod, ObjectNew: tc.pod}
+		g.Expect(podWatchPredicate().Update(update)).To(BeTrue())
+		mapper.Update(ctx, update, q)
+		g.Expect(q.Len()).To(Equal(len(tc.want)))
+		var queued []reconcile.Request
+		for q.Len() > 0 {
+			req, _ := q.Get()
+			queued = append(queued, req)
+			q.Done(req)
+		}
+		g.Expect(queued).To(ConsistOf(tc.want))
 	}
-	g.Expect(queued).To(ConsistOf(request(first), request(second), request(third)))
 }
 
-func TestWatchLogsIndexLookupFailure(t *testing.T) {
+func TestWatchLogsGetFailure(t *testing.T) {
 	g := NewWithT(t)
 	scheme := runtime.NewScheme()
 	g.Expect(v1beta1.AddToScheme(scheme)).To(Succeed())
 	var logged []string
 	ctx := log.IntoContext(t.Context(), funcr.New(func(_, line string) { logged = append(logged, line) }, funcr.Options{}))
-	nm := getTestNM("maintenance", "node")
-	r := &NodeMaintenanceReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(nm).Build()}
+	const broken = "cache-error-node"
+	var queried []client.ObjectKey
+	r := &NodeMaintenanceReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				queried = append(queried, key)
+				if key.Name == broken {
+					return errors.New("cache lookup failed")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()}
 	g.Expect(r.mapPodToMaintenance(ctx, getTestPod("unbound", ""))).To(BeEmpty())
-	g.Expect(logged).To(BeEmpty(), "unbound pods must not query the index")
-	g.Expect(r.mapNodeToMaintenance(ctx, getNode(nm.Spec.NodeName))).To(BeEmpty())
-	g.Expect(logged).To(ConsistOf(And(ContainSubstring("List NodeMaintenance by node"), ContainSubstring(nm.Spec.NodeName))))
+	g.Expect(queried).To(BeEmpty(), "unbound pods must not query the cache")
+	g.Expect(r.mapNodeToMaintenance(ctx, getNode("missing-node"))).To(BeEmpty())
+	g.Expect(logged).To(BeEmpty(), "not found is not an error for event mapping")
+	g.Expect(r.mapNodeToMaintenance(ctx, getNode(broken))).To(BeEmpty())
+	g.Expect(queried).To(Equal([]client.ObjectKey{{Name: "missing-node"}, {Name: broken}}))
+	g.Expect(logged).To(ConsistOf(And(ContainSubstring("Get NodeMaintenance by node"), ContainSubstring(broken))))
 }
 
 func TestPodWatchPredicate(t *testing.T) {

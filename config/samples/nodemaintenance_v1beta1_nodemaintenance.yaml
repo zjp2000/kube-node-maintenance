@@ -4,7 +4,8 @@ metadata:
   labels:
     app.kubernetes.io/name: kube-node-maintenance
     app.kubernetes.io/managed-by: kustomize
-  name: nodemaintenance-sample
+  # Replace both name and nodeName with the target node's name.
+  name: replace-with-test-worker
 spec:
   nodeName: replace-with-test-worker
   reason: Test node maintenance

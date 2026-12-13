@@ -43,7 +43,7 @@ func testPodRefs(names ...string) (refs []v1beta1.PodReference) {
 func TestReadyConditionTransition(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)
-		nm := getTestNM("maintenance", drainTestNode)
+		nm := getTestNM(drainTestNode)
 		nm.Generation = 1
 		setReadyCondition(nm, metav1.ConditionFalse, reasonDraining, "draining")
 		first := expectReady(g, nm, metav1.ConditionFalse, reasonDraining).DeepCopy()
@@ -67,7 +67,7 @@ func TestReadyConditionTransition(t *testing.T) {
 
 func TestReadyConditionBoundsErrorMessage(t *testing.T) {
 	g := NewWithT(t)
-	nm := getTestNM("maintenance", drainTestNode)
+	nm := getTestNM(drainTestNode)
 	setReadyCondition(nm, metav1.ConditionUnknown, reasonReconcileError, strings.Repeat("错", 32768))
 	message := readyCondition(&nm.Status).Message
 	g.Expect(message).To(HavePrefix("错错"))
@@ -78,7 +78,7 @@ func TestReadyConditionBoundsErrorMessage(t *testing.T) {
 
 func TestObservationRequiresConfirmedDrainAndLease(t *testing.T) {
 	g := NewWithT(t)
-	nm := getTestNM("maintenance", drainTestNode)
+	nm := getTestNM(drainTestNode)
 	nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
 	nm.Status.PendingEvictions = testPodRefs("old-pod")
 	completed := DrainResult{PendingKnown: true, Completed: true}

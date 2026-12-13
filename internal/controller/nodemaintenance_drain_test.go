@@ -273,7 +273,7 @@ func TestReconcileReportsEvictionRejections(t *testing.T) {
 
 func TestMaintenanceUpdateKeepsBatchRequeueSchedule(t *testing.T) {
 	g := NewWithT(t)
-	old := getTestNM("maintenance", drainTestNode)
+	old := getTestNM(drainTestNode)
 	current := old.DeepCopy()
 	update := event.UpdateEvent{ObjectOld: old, ObjectNew: current}
 

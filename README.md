@@ -86,13 +86,15 @@ kubectl get nodes
 kubectl get pods -A -o wide
 ```
 
-创建 `NodeMaintenance`（按实际情况替换 `nodeName`）：
+创建 `NodeMaintenance` 时，将 `metadata.name` 和 `spec.nodeName` 都替换为实际节点名称。请显式设置 `metadata.name`，不要依赖 `generateName`。目标节点必须在创建时存在，创建后不能修改 `spec.nodeName`。
+
+`NodeMaintenance` 是集群级资源。在正常准入条件下，Kubernetes 按资源名称保证每个节点最多存在一个维护 CR；即使 CR 正在删除，该名称也要等到 CR 完全删除后才能复用。
 
 ```yaml
 apiVersion: nodemaintenance.zjp2000.github.io/v1beta1
 kind: NodeMaintenance
 metadata:
-  name: worker-maintenance
+  name: maintenance-worker
 spec:
   nodeName: maintenance-worker
   reason: Operating system upgrade
@@ -102,8 +104,8 @@ spec:
 
 ```bash
 kubectl apply -f maintenance.yaml
-kubectl get nm
-kubectl wait --for=condition=Ready nm/worker-maintenance --timeout=10m
+kubectl get nm maintenance-worker
+kubectl wait --for=condition=Ready nm/maintenance-worker --timeout=10m
 ```
 
 更多示例见 [config/samples](config/samples)。
@@ -111,8 +113,8 @@ kubectl wait --for=condition=Ready nm/worker-maintenance --timeout=10m
 ### 4. 查看维护状态
 
 ```bash
-kubectl describe nm worker-maintenance
-kubectl get nm worker-maintenance -o yaml
+kubectl describe nm maintenance-worker
+kubectl get nm maintenance-worker -o yaml
 kubectl get pods -A --field-selector spec.nodeName=maintenance-worker
 ```
 
@@ -131,7 +133,7 @@ Ready=True 不是维护生命周期的终点，也不代表节点上没有任何
 ### 5. 结束维护
 
 ```bash
-kubectl delete nm worker-maintenance --timeout=5m
+kubectl delete nm maintenance-worker --timeout=5m
 kubectl get node maintenance-worker
 ```
 
@@ -165,6 +167,14 @@ E2E 测试覆盖维护生命周期、事件驱动协调、PDB 阻塞、Pod 驱�
 - 项目不提供严格分布式互斥、控制平面 quorum 校验或多节点维护编排，不应与上游 NMO 同时管理同一集群。
 
 卸载前先删除所有维护 CR，并确认节点调度状态已经恢复，再执行 `make undeploy`。
+
+### 升级前清理旧维护请求
+
+新版 v1beta1 不兼容 `metadata.name` 与 `spec.nodeName` 不一致的旧 CR：Webhook 会拒绝这类 CR 的更新，Controller 也无法按节点名将事件映射到它们。资源名称不能原地修改。
+
+1. 部署新版前，使用旧版 Operator 正常删除这些 CR，等待 Finalizer 清理完成。不要强制移除 Finalizer。
+2. 确认节点调度状态已经恢复，再部署新版 Operator 和 CRD。
+3. 如仍需维护，按新命名规则重新创建 CR。
 
 ## 架构设计
 
