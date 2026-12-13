@@ -34,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	runtimecontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -62,6 +63,7 @@ func (r *NodeMaintenanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1beta1.NodeMaintenance{}, builder.WithPredicates(predicate.Funcs{UpdateFunc: maintenanceUpdateRequiresReconcile})).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToMaintenance), builder.WithPredicates(podWatchPredicate())).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeToMaintenance), builder.WithPredicates(nodeWatchPredicate())).
+		WithOptions(runtimecontroller.Options{MaxConcurrentReconciles: 4}).
 		Complete(r)
 }
 

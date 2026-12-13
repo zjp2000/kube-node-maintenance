@@ -125,7 +125,7 @@ Pod / Node 事件通过 Manager Cache 按节点名直接 Get 同名维护 CR，�
 
 ### 3.2 WorkQueue 与重试
 
-WorkQueue 合并重复 Key，同一 CR 正在执行 Reconcile 时收到新事件，会在当前处理结束后再次协调，而非并发处理同一 Key。
+`NodeMaintenance` controller 固定使用 4 个 worker，不同 CR 可以并行 Reconcile。WorkQueue 合并重复 Key，同一 CR 正在执行 Reconcile 时收到新事件，会在当前处理结束后再次协调，而非并发处理同一 Key。worker 数限制的是同时执行的 Reconcile 数，不限制同时处于维护状态的节点数。
 
 | 场景 | 后续处理 |
 | --- | --- |

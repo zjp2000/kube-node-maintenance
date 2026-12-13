@@ -51,6 +51,16 @@ cp -R config "$work/config"
 (cd "$work/config/manager" && "$kustomize" edit set image "controller=$image")
 "$kustomize" build "$work/config/default" | kubectl apply -f -
 kubectl -n "$ns" rollout status "$manager" --timeout=120s
+for ((i = 0; i < 30; i++)); do
+    if kubectl -n "$ns" logs "$manager" --request-timeout=5s | grep -E 'Starting workers.*"controller": *"nodemaintenance".*"worker count": *4[,}]'; then
+        break
+    fi
+    sleep 1
+done
+if (( i == 30 )); then
+    echo 'NodeMaintenance controller did not start with 4 workers' >&2
+    exit 1
+fi
 kubectl wait validatingwebhookconfiguration/kube-node-maintenance-validating-webhook-configuration \
     --for=jsonpath='{.webhooks[0].clientConfig.caBundle}' --timeout=60s
 

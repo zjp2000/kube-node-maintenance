@@ -153,13 +153,15 @@ E2E 测试覆盖维护生命周期、事件驱动协调、PDB 阻塞、Pod 驱�
 
 ## 配置与使用限制
 
+每个活跃的 `NodeMaintenance` controller 固定使用 4 个 worker，不同维护请求可以并行协调，同一个请求仍串行。worker 数不限制同时处于维护状态的节点数，请按工作负载可用性安排维护批次。
+
 | Parameter | Default | Description |
 | --- | ---: | --- |
 | `--drain-batch-size` | 20 | Maximum number of Pods processed concurrently in a single drain batch. Must be greater than zero. |
 
 自定义时，在 [`config/manager/manager.yaml`](config/manager/manager.yaml) 的 `manager` 容器 `args` 列表中追加 `--drain-batch-size=30`（示例），保留其他参数。此设置对整个 Operator 生效，修改后需要重启 Operator（更新 Deployment 会触发滚动重启）。
 
-增大批次可能加快节点排空，但也可能增加 API Server、调度器及剩余节点的负载。该参数限制的是每批尝试处理的 Pod 数，不保证驱逐成功，也不限制 API 请求数或 QPS；Eviction API 仍遵守 PDB 约束。
+增大批次可能加快节点排空，但也可能增加 API Server、调度器及剩余节点的负载。该参数限制的是每批尝试处理的 Pod 数：默认每批最多 20 个 Pod，4 个 worker 同时驱逐时合计最多处理 80 个 Pod。这不保证驱逐成功，也不限制 API 请求数或 QPS；Eviction API 仍遵守 PDB 约束。
 
 - 节点维护 Lease 默认位于 `node-coordination` 命名空间，可通过 `LEASE_NAMESPACE` 修改。协作组件必须使用一致的协调协议和命名空间。
 - Cordon 与 `NoSchedule` 污点不是强制隔离机制；直接绑定或容忍污点的 Pod 仍可能进入节点，后续由控制器通过 Eviction API 处理，PDB 可能阻止驱逐。
