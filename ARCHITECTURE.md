@@ -114,10 +114,10 @@ Controller 监听三个资源，各自使用独立 Predicate 过滤无关事件�
 | 事件源 | 关注的变化 |
 | --- | --- |
 | NodeMaintenance | 创建、删除、Spec 代次变化、删除标记及自身 Finalizer 被移除 |
-| Pod | 已绑定 Pod 的创建、删除、绑定节点变化及影响驱逐判断的字段变化 |
+| Pod | 已绑定 Pod 的创建、删除；新旧至少一方已绑定时，关注绑定节点、UID、OwnerReferences、Mirror 注解是否存在及终态属性变化 |
 | Node | 创建、删除、UID 变化、删除标记、cordon 与维护污点漂移 |
 
-普通 CR Status 更新、Pod Readiness 变化、Node Status 更新等无关变化不会触发协调，减少自循环和无效 Reconcile。
+普通 CR Status 和 Node Status 更新不会触发协调。Pod 更新仅包含删除时间戳、Mirror 注解值、容器状态、Readiness、Pod IP 或无关元数据变化时，也不会触发协调。
 
 Pod / Node 事件通过 Manager Cache 按节点名直接 Get 同名维护 CR，使用资源主键，不遍历维护请求。CR 不存在或正在删除时不入队；删除流程仍由 CR 自身事件及重试推进。缓存可能暂时查不到刚创建的 CR，但 Controller 也监听 CR 自身的 CREATE 事件。
 

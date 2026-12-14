@@ -110,8 +110,12 @@ func TestPodWatchPredicate(t *testing.T) {
 	p := podWatchPredicate()
 	pod := getTestPod("pod", "node")
 	unbound := getTestPod("pod", "")
+	deletionTimestamp := ptr.To(metav1.Now())
+	terminating := pod.DeepCopy()
+	terminating.DeletionTimestamp = deletionTimestamp
 	g.Expect(p.Create(event.CreateEvent{Object: pod})).To(BeTrue())
 	g.Expect(p.Create(event.CreateEvent{Object: unbound})).To(BeFalse())
+	g.Expect(p.Delete(event.DeleteEvent{Object: terminating})).To(BeTrue())
 	g.Expect(p.Delete(event.DeleteEvent{Object: pod, DeleteStateUnknown: true})).To(BeTrue())
 	g.Expect(p.Delete(event.DeleteEvent{Object: unbound})).To(BeFalse())
 	g.Expect(p.Create(event.CreateEvent{Object: getNode("node")})).To(BeFalse())
@@ -127,36 +131,62 @@ func TestPodWatchPredicate(t *testing.T) {
 	failed := terminal.DeepCopy()
 	failed.Status.Phase = corev1.PodFailed
 	g.Expect(p.Update(event.UpdateEvent{ObjectOld: terminal, ObjectNew: failed})).To(BeFalse())
+	pod.Status.Phase = corev1.PodPending
 	mirror := pod.DeepCopy()
 	mirror.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "old"}
-	newMirror := mirror.DeepCopy()
-	newMirror.Annotations[corev1.MirrorPodAnnotationKey] = "new"
-	g.Expect(p.Update(event.UpdateEvent{ObjectOld: mirror, ObjectNew: newMirror})).To(BeTrue())
-
-	pod.Status.Phase = corev1.PodPending
 	for _, tc := range []struct {
 		name   string
+		old    *corev1.Pod
 		change func(*corev1.Pod)
 		want   bool
 	}{
-		{"terminating", func(p *corev1.Pod) { p.DeletionTimestamp = ptr.To(metav1.Now()) }, true},
-		{"replacement", func(p *corev1.Pod) { p.UID = "new" }, true},
-		{"owner references", func(p *corev1.Pod) { p.OwnerReferences = []metav1.OwnerReference{{Name: "owner"}} }, true},
-		{"mirror annotation", func(p *corev1.Pod) { p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: ""} }, true},
-		{"succeeded", func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }, true},
-		{"failed", func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }, true},
-		{"running", func(p *corev1.Pod) { p.Status.Phase = corev1.PodRunning }, false},
-		{"container status", func(p *corev1.Pod) { p.Status.ContainerStatuses = []corev1.ContainerStatus{{RestartCount: 2}} }, false},
-		{"pod IP", func(p *corev1.Pod) { p.Status.PodIP = "10.0.0.1" }, false},
-		{"readiness", func(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse }, false},
-		{"labels", func(p *corev1.Pod) { p.Labels = map[string]string{"unrelated": "label"} }, false},
-		{"annotations", func(p *corev1.Pod) { p.Annotations = map[string]string{"unrelated": "annotation"} }, false},
+		{"terminating", pod, func(p *corev1.Pod) { p.DeletionTimestamp = deletionTimestamp }, false},
+		{"replacement", pod, func(p *corev1.Pod) { p.UID = "new" }, true},
+		{"owner references", pod, func(p *corev1.Pod) { p.OwnerReferences = []metav1.OwnerReference{{Name: "owner"}} }, true},
+		{"mirror annotation", pod, func(p *corev1.Pod) { p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "mirror"} }, true},
+		{"empty mirror annotation", pod, func(p *corev1.Pod) { p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: ""} }, true},
+		{"mirror value", mirror, func(p *corev1.Pod) { p.Annotations[corev1.MirrorPodAnnotationKey] = "new" }, false},
+		{"empty mirror value", mirror, func(p *corev1.Pod) { p.Annotations[corev1.MirrorPodAnnotationKey] = "" }, false},
+		{"succeeded", pod, func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }, true},
+		{"failed", pod, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }, true},
+		{"running", pod, func(p *corev1.Pod) { p.Status.Phase = corev1.PodRunning }, false},
+		{"container status", pod, func(p *corev1.Pod) { p.Status.ContainerStatuses = []corev1.ContainerStatus{{RestartCount: 2}} }, false},
+		{"pod IP", pod, func(p *corev1.Pod) { p.Status.PodIP = "10.0.0.1" }, false},
+		{"readiness", pod, func(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse }, false},
+		{"labels", pod, func(p *corev1.Pod) { p.Labels = map[string]string{"unrelated": "label"} }, false},
+		{"annotations", pod, func(p *corev1.Pod) { p.Annotations = map[string]string{"unrelated": "annotation"} }, false},
+		{"resource version", pod, func(p *corev1.Pod) { p.ResourceVersion = "2" }, false},
+		{"terminating and replacement", pod, func(p *corev1.Pod) {
+			p.DeletionTimestamp = deletionTimestamp
+			p.UID = "new"
+		}, true},
+		{"terminating and node change", pod, func(p *corev1.Pod) {
+			p.DeletionTimestamp = deletionTimestamp
+			p.Spec.NodeName = "other-node"
+		}, true},
+		{"terminating and succeeded", pod, func(p *corev1.Pod) {
+			p.DeletionTimestamp = deletionTimestamp
+			p.Status.Phase = corev1.PodSucceeded
+		}, true},
+		{"mirror value and owner references", mirror, func(p *corev1.Pod) {
+			p.Annotations[corev1.MirrorPodAnnotationKey] = "new"
+			p.OwnerReferences = []metav1.OwnerReference{{Name: "owner"}}
+		}, true},
+		{"mirror value and failed", mirror, func(p *corev1.Pod) {
+			p.Annotations[corev1.MirrorPodAnnotationKey] = "new"
+			p.Status.Phase = corev1.PodFailed
+		}, true},
+		{"terminating and mirror value", mirror, func(p *corev1.Pod) {
+			p.DeletionTimestamp = deletionTimestamp
+			p.Annotations[corev1.MirrorPodAnnotationKey] = "new"
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			updated := pod.DeepCopy()
+			updated := tc.old.DeepCopy()
 			tc.change(updated)
-			NewWithT(t).Expect(p.Update(event.UpdateEvent{ObjectOld: pod, ObjectNew: updated})).To(Equal(tc.want))
-			NewWithT(t).Expect(p.Update(event.UpdateEvent{ObjectOld: updated, ObjectNew: pod})).To(Equal(tc.want))
+			g := NewWithT(t)
+			g.Expect(p.Update(event.UpdateEvent{ObjectOld: tc.old, ObjectNew: updated})).To(Equal(tc.want))
+			g.Expect(p.Update(event.UpdateEvent{ObjectOld: updated, ObjectNew: tc.old})).To(Equal(tc.want))
 		})
 	}
 }

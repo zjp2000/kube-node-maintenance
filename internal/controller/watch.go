@@ -68,16 +68,15 @@ func podWatchPredicate() predicate.Predicate {
 }
 
 func podMaintenanceRelevantChanged(oldPod, newPod *corev1.Pod) bool {
-	oldMirror, oldHasMirror := oldPod.Annotations[corev1.MirrorPodAnnotationKey]
-	newMirror, newHasMirror := newPod.Annotations[corev1.MirrorPodAnnotationKey]
+	_, oldHasMirror := oldPod.Annotations[corev1.MirrorPodAnnotationKey]
+	_, newHasMirror := newPod.Annotations[corev1.MirrorPodAnnotationKey]
 	terminal := func(pod *corev1.Pod) bool {
 		return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
 	}
 	return oldPod.Spec.NodeName != newPod.Spec.NodeName ||
 		oldPod.UID != newPod.UID ||
-		!oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) ||
 		!equality.Semantic.DeepEqual(oldPod.OwnerReferences, newPod.OwnerReferences) ||
-		oldHasMirror != newHasMirror || oldMirror != newMirror ||
+		oldHasMirror != newHasMirror ||
 		terminal(oldPod) != terminal(newPod)
 }
 
