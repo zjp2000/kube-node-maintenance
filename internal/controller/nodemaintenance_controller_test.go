@@ -59,43 +59,6 @@ var _ = Describe("Node Maintenance", func() {
 		nodeOne = getNode(taintedNodeName)
 	})
 	Context("Functionality test", func() {
-		Context("Testing initMaintenanceStatus", func() {
-			var nm *v1beta1.NodeMaintenance
-			BeforeEach(func() {
-				Expect(k8sClient.Create(ctx, nodeOne)).To(Succeed())
-				DeferCleanup(k8sClient.Delete, ctx, nodeOne)
-
-				podOne, podTwo = getTestPod("test-pod-1", taintedNodeName), getTestPod("test-pod-2", taintedNodeName)
-				Expect(k8sClient.Create(ctx, podOne)).To(Succeed())
-				Expect(k8sClient.Create(ctx, podTwo)).To(Succeed())
-				DeferCleanup(cleanupPod, ctx, podOne)
-				DeferCleanup(cleanupPod, ctx, podTwo)
-				nm = getTestNM(taintedNodeName)
-			})
-			It("initializes the pending inventory and Ready condition", func() {
-				nm.Generation = 1
-
-				Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
-				ready := expectReady(Default, nm, metav1.ConditionUnknown, reasonInitializing)
-				Expect(ready.Message).To(Equal("Initializing node maintenance."))
-				Expect(nm.Status.OriginalScheduling).To(BeEmpty())
-				Expect(nm.Status.PendingEvictions).To(Equal(GetPodRefList([]corev1.Pod{*podOne, *podTwo})))
-			})
-
-			It("rebuilds the inventory without overwriting an existing snapshot", func() {
-				nm.Status.OriginalScheduling = v1beta1.SchedulingCordoned
-				Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
-				expectReady(Default, nm, metav1.ConditionUnknown, reasonInitializing)
-				Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingCordoned))
-
-				setReadyCondition(nm, metav1.ConditionTrue, reasonMaintenanceActive, messageMaintenanceActive)
-				nm.Status.PendingEvictions = nil
-				before := nm.Status.DeepCopy()
-				Expect(initMaintenanceStatus(ctx, nm, drainManager)).To(Succeed())
-				Expect(nm.Status).To(Equal(*before))
-			})
-		})
-
 		Context("Testing Taints", func() {
 			BeforeEach(func() {
 				Expect(k8sClient.Create(ctx, nodeOne)).To(Succeed())
@@ -459,7 +422,7 @@ var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode
 	Expect(err).NotTo(HaveOccurred())
 	patches, requests := 0, 0
 	before := nm.DeepCopy()
-	reconciler := *r
+	reconciler := NodeMaintenanceReconciler{APIReader: r.APIReader, Recorder: r.Recorder, DrainBatchSize: r.DrainBatchSize}
 	reconciler.Client = interceptor.NewClient(cl, interceptor.Funcs{
 		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			patches++

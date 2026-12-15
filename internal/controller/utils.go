@@ -49,6 +49,7 @@ func GetPodRefList(pods []corev1.Pod) (result []v1beta1.PodReference) {
 		result = append(result, v1beta1.PodReference{
 			Namespace: pod.Namespace,
 			Name:      pod.Name,
+			UID:       pod.UID,
 		})
 	}
 	return result

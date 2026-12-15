@@ -39,7 +39,7 @@ var _ = It("does not delete a Lease taken over after the ownership check", func(
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(k8sClient.Delete, ctx, held)
 
-	reconciler := *r
+	reconciler := NodeMaintenanceReconciler{Client: r.Client}
 	reconciler.LeaseManager = fakeLeaseManager{get: func(ctx context.Context, obj client.Object) (*coordv1.Lease, error) {
 		before, err := r.LeaseManager.GetLease(ctx, obj)
 		Expect(err).NotTo(HaveOccurred())

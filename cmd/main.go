@@ -87,7 +87,7 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.IntVar(&drainBatchSize, "drain-batch-size", controller.DefaultDrainBatchSize,
-		"Maximum number of Pods to process concurrently in a single drain batch.")
+		"Maximum number of Pod eviction attempts per maintenance reconcile.")
 	opts := zap.Options{
 		Development: true,
 	}

@@ -149,7 +149,7 @@ func TestReconcileSkipsFinalStatusWhenCanceled(t *testing.T) {
 
 	// Restart after acquisition but before the snapshot write, and process deletion.
 	g.Expect(r.Delete(t.Context(), nm)).To(Succeed())
-	restarted := *r
+	restarted := NodeMaintenanceReconciler{Client: r.Client, APIReader: r.APIReader, Recorder: r.Recorder, DrainBatchSize: r.DrainBatchSize}
 	restarted.LeaseManager = fakeLeaseManager{
 		request: rejectLeaseRequest(t),
 		get: func(ctx context.Context, _ client.Object) (*coordv1.Lease, error) {
@@ -442,13 +442,13 @@ func TestReconcileStopsIfLeaseIsLostDuringSnapshotWrite(t *testing.T) {
 }
 
 func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
-	for _, block := range []string{"discovery", "eviction", "pod termination query", "429 retry sleep"} {
+	for _, block := range []string{"initial pod list", "eviction", "final pod list"} {
 		t.Run(block, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := NewWithT(t)
 				ctx := t.Context()
 				nm, node := leaseTestObjects(false)
-				nm.Status = v1beta1.NodeMaintenanceStatus{} // Record the initial inventory and snapshot.
+				nm.Status = v1beta1.NodeMaintenanceStatus{}
 				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 				server := newDrainTestServer(drainTestPods(node.Name, 7)...)
 				lost := lease.AlreadyHeldError{}
@@ -457,22 +457,21 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 				lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
 					requests++
 					if requests == 3 {
-						if block != "429 retry sleep" && blocked.Load() == 0 {
+						if blocked.Load() == 0 {
 							t.Error("no in-flight drain request to cancel")
 						}
-						return lost // First renewal succeeded; the second loses the Lease.
+						return lost
 					}
 					return nil
 				}}
 				r := newLeaseTestReconciler(t, lm, interceptor.Funcs{
 					Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-						if _, ok := obj.(*v1beta1.NodeMaintenance); ok {
-							return cl.Patch(ctx, obj, patch, opts...)
-						}
-						patches++
-						if patches == 1 {
-							// Start the batch just before a renewal; its own deadline is longer than the time left until then.
-							time.Sleep(2*LeaseRenewInterval - time.Second)
+						if _, ok := obj.(*corev1.Node); ok {
+							patches++
+							if patches == 1 {
+								// Bring the next Lease renewal inside the short drain deadline.
+								time.Sleep(2*LeaseRenewInterval - time.Second)
+							}
 						}
 						return cl.Patch(ctx, obj, patch, opts...)
 					},
@@ -480,21 +479,16 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 				r.DrainBatchSize = 5
 				base := r.MgrConfig.Transport
 				firstPass := true
-				server.evict = func(*http.Request, string) error {
-					if block == "429 retry sleep" {
-						return apiErrors.NewTooManyRequests("PDB blocks eviction", 0)
-					}
-					return nil // Accepted, but the pod doesn't terminate.
-				}
+				server.evict = func(*http.Request, string) error { return nil }
 				r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
 					path := req.URL.Path
-					discovery := path == "/api/v1"
 					eviction := strings.HasSuffix(path, "/eviction")
-					podQuery := strings.Contains(path, "/pods/") && !eviction
 					if eviction {
 						evictions.Add(1)
 					}
-					if firstPass && ((block == "discovery" && discovery) || (block == "eviction" && eviction) || (block == "pod termination query" && podQuery)) {
+					if firstPass && ((block == "eviction" && eviction) ||
+						(path == "/api/v1/pods" && ((block == "initial pod list" && server.lists.Load() == 0) ||
+							(block == "final pod list" && server.lists.Load() == 1)))) {
 						blocked.Add(1)
 						defer blocked.Add(-1)
 						<-req.Context().Done()
@@ -510,31 +504,34 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 				g.Expect(result).To(Equal(ctrl.Result{}))
 				g.Expect(blocked.Load()).To(BeZero(), "drain request must have exited")
 				g.Expect(requests).To(Equal(3))
-				g.Expect(server.lists.Load()).To(Equal(int32(2)), "no refresh or additional batch after lease loss")
-				if block == "discovery" {
+				if block == "initial pod list" {
 					g.Expect(evictions.Load()).To(BeZero())
+					g.Expect(server.lists.Load()).To(BeZero())
 				} else {
-					g.Expect(evictions.Load()).To(Equal(int32(5)), "no retries after lease loss")
+					g.Expect(evictions.Load()).To(Equal(int32(5)), "no more dispatch after lease loss")
+					g.Expect(server.lists.Load()).To(Equal(int32(1)), "no additional list after lease loss")
 				}
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-				ready := expectReady(g, nm, metav1.ConditionUnknown, reasonLeaseLost)
-				g.Expect(ready.Message).To(ContainSubstring("lease renewal failed"))
+				expectReady(g, nm, metav1.ConditionUnknown, reasonLeaseLost)
 				g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
-				g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("pod-00", "pod-01", "pod-02", "pod-03", "pod-04", "pod-05", "pod-06")))
 				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 				g.Expect(node.Spec.Unschedulable).To(BeTrue())
 
 				firstPass, server.evict = false, nil
 				evictions.Store(0)
+				time.Sleep(DefaultEvictionRetryDelay)
 				result, err = r.Reconcile(ctx, req)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(result.RequeueAfter).To(Equal(DrainBatchRequeueInterval))
 				g.Expect(requests).To(Equal(4), "recovery must acquire again")
-				g.Expect(evictions.Load()).To(Equal(int32(5)), "recovery still does only one batch")
+				g.Expect(evictions.Load()).To(Equal(int32(5)))
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-				g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
-				expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
-				g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("pod-05", "pod-06")))
+				if block == "eviction" {
+					expectReady(g, nm, metav1.ConditionFalse, reasonDrainError)
+				} else {
+					expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
+				}
+				g.Expect(nm.Status.PendingEvictions).To(HaveLen(2))
 
 				result, err = r.Reconcile(ctx, req)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -610,6 +607,7 @@ func leaseTestObjects(deleting bool) (*v1beta1.NodeMaintenance, *corev1.Node) {
 	node := getNode("node")
 	node.UID = "node-uid"
 	nm := getTestNM(node.Name)
+	nm.UID = "maintenance-uid"
 	setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
 	if deleting {
 		nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}

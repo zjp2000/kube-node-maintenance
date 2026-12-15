@@ -51,18 +51,10 @@ func setReadyCondition(nm *v1beta1.NodeMaintenance, status metav1.ConditionStatu
 	})
 }
 
-func initMaintenanceStatus(ctx context.Context, nm *v1beta1.NodeMaintenance, manager *DrainManager) error {
-	if ready := readyCondition(&nm.Status); ready != nil && ready.Reason != reasonInitializationFailed {
-		return nil
+func initMaintenanceStatus(nm *v1beta1.NodeMaintenance) {
+	if ready := readyCondition(&nm.Status); ready == nil || ready.Reason == reasonInitializationFailed {
+		setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
 	}
-	pending, err := manager.ListPodsForDeletion(ctx, nm.Spec.NodeName)
-	if err != nil {
-		setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializationFailed, err.Error())
-		return err
-	}
-	updatePendingEvictions(&nm.Status, DrainResult{PendingKnown: true, PendingPods: pending.Pods()})
-	setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
-	return nil
 }
 
 func (r *NodeMaintenanceReconciler) ensureOriginalScheduling(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, before *v1beta1.NodeMaintenanceStatus) error {
@@ -92,18 +84,24 @@ func (r *NodeMaintenanceReconciler) ensureOriginalScheduling(ctx context.Context
 	return nil
 }
 
-func updatePendingEvictions(status *v1beta1.NodeMaintenanceStatus, result DrainResult) {
-	if !result.PendingKnown {
+func updateDrainInventory(status *v1beta1.NodeMaintenanceStatus, result DrainResult) {
+	if !result.HasInventory {
 		return
 	}
-	refs := GetPodRefList(result.PendingPods)
-	slices.SortFunc(refs, func(a, b v1beta1.PodReference) int {
-		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
-	})
-	status.PendingEvictions = refs
+	status.PendingEvictions = sortedPodRefs(result.PendingPods)
+	status.TerminatingPods = sortedPodRefs(result.TerminatingPods)
+	status.BlockedEvictions = sortedPodRefs(result.BlockedPods)
 }
 
-func applyMaintenanceObservation(nm *v1beta1.NodeMaintenance, result DrainResult, drainAttempted bool, err error) {
+func sortedPodRefs(pods []corev1.Pod) []v1beta1.PodReference {
+	refs := GetPodRefList(pods)
+	slices.SortFunc(refs, func(a, b v1beta1.PodReference) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.UID, b.UID))
+	})
+	return refs
+}
+
+func applyMaintenanceObservation(nm *v1beta1.NodeMaintenance, result DrainResult, err error) {
 	var lost leaseRenewalError
 	var missing nodeNotFoundError
 	switch {
@@ -113,31 +111,32 @@ func applyMaintenanceObservation(nm *v1beta1.NodeMaintenance, result DrainResult
 	case errors.As(err, &missing):
 		setReadyCondition(nm, metav1.ConditionFalse, reasonNodeNotFound, err.Error())
 		return
-	case !drainAttempted:
-		if err != nil {
-			setReadyCondition(nm, metav1.ConditionUnknown, reasonReconcileError, err.Error())
-		}
+	case err != nil:
+		setReadyCondition(nm, metav1.ConditionUnknown, reasonReconcileError, err.Error())
+		return
+	case !result.Started:
 		return
 	}
 
-	updatePendingEvictions(&nm.Status, result)
-	var blocked evictionBlockedError
+	updateDrainInventory(&nm.Status, result)
+	message := fmt.Sprintf("%d pending, %d terminating, %d blocked.",
+		len(nm.Status.PendingEvictions), len(nm.Status.TerminatingPods), len(nm.Status.BlockedEvictions))
 	switch {
-	case result.PendingKnown && len(result.PendingPods) > 0:
-		switch {
-		case errors.As(err, &blocked):
-			setReadyCondition(nm, metav1.ConditionFalse, reasonEvictionBlocked, blocked.Error())
-		case err != nil:
-			setReadyCondition(nm, metav1.ConditionFalse, reasonDrainError, err.Error())
-		default:
-			setReadyCondition(nm, metav1.ConditionFalse, reasonDraining, "Evicting the remaining pods.")
+	case !result.InventoryKnown:
+		if result.InventoryErr != nil {
+			message += " Observation failed: " + result.InventoryErr.Error()
 		}
-	case err != nil:
-		setReadyCondition(nm, metav1.ConditionUnknown, reasonDrainError, err.Error())
-	case result.PendingKnown && result.Completed:
+		setReadyCondition(nm, metav1.ConditionUnknown, reasonDrainError, message)
+	case result.DispatchErr != nil:
+		setReadyCondition(nm, metav1.ConditionUnknown, reasonDrainError, message+" "+result.DispatchErr.Error())
+	case result.Completed:
 		setReadyCondition(nm, metav1.ConditionTrue, reasonMaintenanceActive, messageMaintenanceActive)
+	case result.BlockedErr != nil:
+		setReadyCondition(nm, metav1.ConditionFalse, reasonEvictionBlocked, message+" "+result.BlockedErr.Error())
+	case result.AttemptErr != nil:
+		setReadyCondition(nm, metav1.ConditionFalse, reasonDrainError, message+" "+result.AttemptErr.Error())
 	default:
-		setReadyCondition(nm, metav1.ConditionUnknown, reasonDrainError, "Drain did not confirm that all evictable pods are gone.")
+		setReadyCondition(nm, metav1.ConditionFalse, reasonDraining, message)
 	}
 }
 

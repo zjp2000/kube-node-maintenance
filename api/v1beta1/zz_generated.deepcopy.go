@@ -107,6 +107,16 @@ func (in *NodeMaintenanceStatus) DeepCopyInto(out *NodeMaintenanceStatus) {
 		*out = make([]PodReference, len(*in))
 		copy(*out, *in)
 	}
+	if in.TerminatingPods != nil {
+		in, out := &in.TerminatingPods, &out.TerminatingPods
+		*out = make([]PodReference, len(*in))
+		copy(*out, *in)
+	}
+	if in.BlockedEvictions != nil {
+		in, out := &in.BlockedEvictions, &out.BlockedEvictions
+		*out = make([]PodReference, len(*in))
+		copy(*out, *in)
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]v1.Condition, len(*in))

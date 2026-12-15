@@ -122,11 +122,17 @@ kubectl get pods -A --field-selector spec.nodeName=maintenance-worker
 
 | Ready | 含义 |
 | --- | --- |
-| True | 最近一次协调确认维护调度约束已设置，且没有待驱逐 Pod |
+| True | 最近一次协调确认维护调度约束已设置，且没有待驱逐或正在终止的目标 Pod |
 | False | 已知尚未达到维护目标 |
 | Unknown | 当前无法可靠确认维护状态 |
 
-`status.pendingEvictions` 记录最近一次可靠确认的待驱逐 Pod，不仅限于 PDB 阻塞的 Pod。
+Status 中的 Pod 引用包括 namespace、name 和 UID：
+
+- `pendingEvictions`：尚未进入删除流程的驱逐目标。
+- `terminatingPods`：已开始删除、但仍存在的驱逐目标；不重复请求驱逐。
+- `blockedEvictions`：待驱逐 Pod 中最近一次 Eviction 被 API 明确拒绝的对象，例如 PDB 或 API 限流。这不代表限制一定仍存在。
+
+控制器只提交有界批次的 Eviction 请求，不同步等待 Pod 删除。Pod Watch 和定时复查负责确认结果；重启后重新读取集群状态，无须恢复后台任务。
 
 Ready=True 不是维护生命周期的终点，也不代表节点上没有任何 Pod。执行检修或重启前仍需核验节点及工作负载状态。
 
@@ -137,7 +143,7 @@ kubectl delete nm maintenance-worker --timeout=5m
 kubectl get node maintenance-worker
 ```
 
-如果请求已记录原始调度状态，控制器会在 Lease 保护下清除本次维护设置并恢复节点；原本已 cordon 的节点不会被自动 uncordon。如果请求还没有记录该状态（例如仍在等其他控制器释放 Lease），删除不会申请 Lease，也不会修改节点。控制器只释放 KNM 自己持有的 Lease，然后移除 Finalizer。
+如果请求已记录原始调度状态，控制器会在 Lease 保护下清除本次维护设置并恢复节点；原本已 cordon 的节点不会被自动 uncordon。如果请求还没有记录该状态（例如仍在等其他控制器释放 Lease），删除不会申请 Lease，也不会修改节点。控制器只释放 KNM 自己持有的 Lease，然后移除 Finalizer。删除 CR 不会撤销 API Server 已接受的 Eviction。
 
 若删除未完成，请检查 CR、节点、Lease 和控制器日志，不要直接移除 Finalizer 绕过清理。
 
@@ -149,7 +155,7 @@ make test                # 单元测试与 envtest
 make test-e2e            # 独立 kind 集群端到端测试
 ```
 
-E2E 测试覆盖维护生命周期、事件驱动协调、PDB 阻塞、Pod 驱逐豁免与准入校验，需要 Docker、kind、kubectl 和 curl。
+E2E 测试覆盖慢终止、PDB、公平调度、多节点进度、维护取消、重启恢复、Pod 驱逐豁免与准入校验，需要 Docker、kind、kubectl 和 curl。
 
 ## 配置与使用限制
 
@@ -157,11 +163,11 @@ E2E 测试覆盖维护生命周期、事件驱动协调、PDB 阻塞、Pod 驱�
 
 | Parameter | Default | Description |
 | --- | ---: | --- |
-| `--drain-batch-size` | 20 | Maximum number of Pods processed concurrently in a single drain batch. Must be greater than zero. |
+| `--drain-batch-size` | 20 | Maximum number of Pod eviction attempts per maintenance reconcile. Must be greater than zero. |
 
 自定义时，在 [`config/manager/manager.yaml`](config/manager/manager.yaml) 的 `manager` 容器 `args` 列表中追加 `--drain-batch-size=30`（示例），保留其他参数。此设置对整个 Operator 生效，修改后需要重启 Operator（更新 Deployment 会触发滚动重启）。
 
-增大批次可能加快节点排空，但也可能增加 API Server、调度器及剩余节点的负载。该参数限制的是每批尝试处理的 Pod 数：默认每批最多 20 个 Pod，4 个 worker 同时驱逐时合计最多处理 80 个 Pod。这不保证驱逐成功，也不限制 API 请求数或 QPS；Eviction API 仍遵守 PDB 约束。
+默认每轮最多尝试驱逐 20 个 Pod，最多同时发送 5 个请求。轮转调度跳过冷却中的 Pod，避免被拒绝的对象一直占据批次。批次不限制已经进入终止流程的 Pod 总数，也不改变 PDB、Pod 优雅终止或 Lease 生命周期。
 
 - 节点维护 Lease 默认位于 `node-coordination` 命名空间，可通过 `LEASE_NAMESPACE` 修改。协作组件必须使用一致的协调协议和命名空间。
 - Cordon 与 `NoSchedule` 污点不是强制隔离机制；直接绑定或容忍污点的 Pod 仍可能进入节点，后续由控制器通过 Eviction API 处理，PDB 可能阻止驱逐。

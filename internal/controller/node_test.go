@@ -194,7 +194,7 @@ var _ = It("reapplies taints after real Node status and spec conflicts", func() 
 	DeferCleanup(k8sClient.Delete, ctx, node)
 	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: r.Scheme})
 	Expect(err).NotTo(HaveOccurred())
-	reconciler := *r
+	reconciler := NodeMaintenanceReconciler{APIReader: r.APIReader, Recorder: r.Recorder}
 	patches := 0
 	reconciler.Client = interceptor.NewClient(cl, interceptor.Funcs{
 		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {

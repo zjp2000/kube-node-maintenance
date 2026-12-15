@@ -75,6 +75,7 @@ func podMaintenanceRelevantChanged(oldPod, newPod *corev1.Pod) bool {
 	}
 	return oldPod.Spec.NodeName != newPod.Spec.NodeName ||
 		oldPod.UID != newPod.UID ||
+		!oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) ||
 		!equality.Semantic.DeepEqual(oldPod.OwnerReferences, newPod.OwnerReferences) ||
 		oldHasMirror != newHasMirror ||
 		terminal(oldPod) != terminal(newPod)

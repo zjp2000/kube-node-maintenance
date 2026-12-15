@@ -67,12 +67,14 @@ CR 的唯一性由 API Server 保证，而不是由 Webhook 查询其他 CR 保�
 | 字段 | 含义 |
 | --- | --- |
 | `originalScheduling` | 首次修改节点前持久化的调度状态：`Cordoned` 或 `Uncordoned` |
-| `pendingEvictions` | 最近一次可靠确认的剩余待驱逐 Pod（namespace/name） |
+| `pendingEvictions` | 尚未进入删除流程的驱逐目标 |
+| `terminatingPods` | 已进入删除流程但仍存在的驱逐目标 |
+| `blockedEvictions` | 最近一次 Eviction 被 API 明确拒绝、且仍在 pending 中的 Pod |
 | `conditions` | 维护目标的观测结果，当前使用 Ready Condition |
 
 `originalScheduling` 在单个 CR 生命周期内只采集一次。字段缺失表示本次请求尚未持久化快照，也未执行节点修改；字段非空表示节点可能已经被修改，即使控制器可能在写入快照后立即退出。
 
-`pendingEvictions` 不是驱逐历史，也不是专门的 PDB 阻塞清单；观测失败时保留上一轮可靠结果，避免将未知误判为空。
+三份清单按 namespace/name 排序，UID 区分同名重建的 Pod，不保存驱逐历史。观测失败时保留最近一次可靠结果，避免将未知误判为空。
 
 ### 2.3 Ready Condition
 
@@ -92,11 +94,10 @@ stateDiagram-v2
 | Reason | Ready | 含义 |
 | --- | --- | --- |
 | Initializing | Unknown | 正在初始化维护状态 |
-| InitializationFailed | Unknown | 初始 Pod 清单获取失败 |
-| Draining | False | 存在待驱逐 Pod |
-| EvictionBlocked | False | 剩余 Pod 的驱逐请求被 API 拒绝 |
-| DrainError | False / Unknown | 驱逐失败，取决于是否确认仍有待驱逐 Pod |
-| MaintenanceActive | True | 维护调度约束已设置，待驱逐集合为空 |
+| Draining | False | 仍有待驱逐或正在终止的目标 Pod |
+| EvictionBlocked | False | 待驱逐 Pod 的最近一次 Eviction 被 API 拒绝 |
+| DrainError | False / Unknown | 驱逐请求发生临时错误且目标仍存在，或无法取得完整观测 |
+| MaintenanceActive | True | 维护调度约束已设置，且待驱逐和正在终止的目标均已消失 |
 | NodeNotFound | False | 确认目标节点不存在 |
 | ReconcileError | Unknown | 其他协调操作失败 |
 | LeaseLost | Unknown | Lease 续期失败 |
@@ -114,10 +115,10 @@ Controller 监听三个资源，各自使用独立 Predicate 过滤无关事件�
 | 事件源 | 关注的变化 |
 | --- | --- |
 | NodeMaintenance | 创建、删除、Spec 代次变化、删除标记及自身 Finalizer 被移除 |
-| Pod | 已绑定 Pod 的创建、删除；新旧至少一方已绑定时，关注绑定节点、UID、OwnerReferences、Mirror 注解是否存在及终态属性变化 |
+| Pod | 已绑定 Pod 的创建、删除；新旧至少一方已绑定时，关注绑定节点、UID、DeletionTimestamp、OwnerReferences、Mirror 注解是否存在及终态属性变化 |
 | Node | 创建、删除、UID 变化、删除标记、cordon 与维护污点漂移 |
 
-普通 CR Status 和 Node Status 更新不会触发协调。Pod 更新仅包含删除时间戳、Mirror 注解值、容器状态、Readiness、Pod IP 或无关元数据变化时，也不会触发协调。
+普通 CR Status 和 Node Status 更新不会触发协调。Pod 更新仅包含 Mirror 注解值、容器状态、Readiness、Pod IP 或无关元数据变化时，也不会触发协调。
 
 Pod / Node 事件通过 Manager Cache 按节点名直接 Get 同名维护 CR，使用资源主键，不遍历维护请求。CR 不存在或正在删除时不入队；删除流程仍由 CR 自身事件及重试推进。缓存可能暂时查不到刚创建的 CR，但 Controller 也监听 CR 自身的 CREATE 事件。
 
@@ -132,13 +133,15 @@ Pod / Node 事件通过 Manager Cache 按节点名直接 Get 同名维护 CR，�
 | Lease 被其他有效持有者占用，或创建时返回 AlreadyExists | 5 秒后重新申请并检查持有者，不阻塞 Worker 等待 |
 | Node Taints、Cordon 或 CR Finalizer Patch 冲突 | 本轮使用 `RetryOnConflict(DefaultRetry)` 有限重试；耗尽后返回 error |
 | Status（含原始调度快照）更新、Lease 更新或删除冲突 | 返回 error，由下一轮 Reconcile 重新读取并判断 |
-| 一批驱逐完成但仍有剩余 Pod，无错误 | 1 秒后重试 |
-| 初始化或排空失败 | 5 秒后重试 |
+| 存在可立即尝试的 Pending Pod | 1 秒后推进下一轮 |
+| Pending Pod 全部处于冷却期 | 最早冷却到期时重试；同时有 Terminating Pod 时也考虑其复查时间 |
+| 只剩 Terminating Pod | 10 秒后复查 |
+| Pod 清单观测失败 | 5 秒后重试 |
 | 维护就绪 | 1 分钟后复查 |
 | 其他协调错误、Lease 续期失败 | 返回 error，WorkQueue 限速重试 |
 | 非删除流程确认 Node 不存在 | 报告 NodeNotFound，不主动重试；Node Create 事件可重新触发 |
 
-事件驱动降低发现变化的延迟，周期复查则为已安排复查的维护请求提供兜底。`RequeueAfter` 是计划重试间隔而非冷却时间，新的事件可能提前触发协调；正在运行的驱逐批次不会被新事件立即中断。
+事件驱动降低发现变化的延迟，周期复查则为已安排复查的维护请求提供兜底。Watch 事件可以在 `RequeueAfter` 前触发协调，但不能绕过单 Pod 冷却，也不会取消已经运行的 Reconcile。
 
 ## 4. 节点维护生命周期
 
@@ -153,7 +156,7 @@ flowchart TD
     E -->|是| F[续期保护 / 重新读取 Node 并校验 UID]
     F --> G[持久化原始调度状态]
     G --> H[同步 Taint 与 Cordon]
-    H --> I[驱逐一批 Pod / 重新观测]
+    H --> I[观测与分类 / 提交有限 Eviction / 再观测]
     I --> J{确认排空?}
     J -->|是| K[Ready=True / 定期复查]
     J -->|否| L[更新 Status / 重试]
@@ -167,11 +170,11 @@ flowchart TD
 
 ### 4.1 进入维护
 
-1. 初始化并持久化待驱逐 Pod 清单和 Ready Condition，然后读取 Node。初始化失败或读取不到 Node 时不添加 Finalizer。
+1. 初始化并持久化 Ready Condition，然后读取 Node。初始化失败或读取不到 Node 时不添加 Finalizer。
 2. 使用带 ResourceVersion 的 Patch 确保 Finalizer 已持久化，成功后才申请 Lease。获得 Lease 后启动续期保护，再次读取 Node 并校验 UID，防止申请期间节点被替换。
 3. 若尚未持久化 `originalScheduling`，记录最新 Node 的 `spec.unschedulable`。快照写入失败时中止本轮节点操作。
 4. 同步 `node.kubernetes.io/unschedulable:NoSchedule` 和 `nodemaintenance.zjp2000.github.io/drain:NoSchedule` 污点，再设置 `spec.unschedulable=true`。
-5. 执行一个驱逐批次，根据重新观测的结果更新 Status 并安排后续协调。
+5. 在 Lease Work Context 下观测 Pod，分批提交 Eviction；按实际清单更新 Status 并安排后续协调。
 
 快照必须先于节点修改持久化，否则控制器在 cordon 后重启，可能无法区分节点原本的调度状态。
 Node 和 Finalizer 的每次 Patch 尝试都通过 APIReader 直读资源，校验 UID，再根据最新内容构造带 ResourceVersion 的乐观锁 Patch。Node 操作始终使用 Lease 保护的 `workCtx`；Finalizer 还要求 Generation、Status 和删除状态满足本轮操作前提，否则返回错误，由下一轮重新判断。
@@ -180,7 +183,7 @@ Node 和 Finalizer 的每次 Patch 尝试都通过 APIReader 直读资源，校�
 
 Ready=True 后，CR 仍然存在，控制器继续监听 Pod 与 Node 事件并定期复查。每轮重新确认 Lease、同步调度约束并检查待驱逐 Pod。
 
-若发现新的待驱逐 Pod，先发布 `Ready=False / Draining` 与清单，再执行 Eviction；该 Status 写入失败时中止批次。再次确认排空后恢复为 True。
+若重新发现驱逐目标，先发布 `Ready=False / Draining` 与清单，再处理可以驱逐的 Pod；该 Status 写入失败时中止批次。再次确认排空后恢复为 True。
 
 Cordon 与 NoSchedule 不能阻止所有 Pod 进入节点。直接指定 `spec.nodeName`、Binding API、容忍相关污点及在途调度均可能绕过常规调度约束。因此该机制提供持续维护与最终收敛尝试，而非实时、强制的安全隔离。
 
@@ -214,38 +217,31 @@ flowchart TD
 
 原本可调度的节点先 uncordon，再移除对应污点，以避免节点控制器重新添加标准污点。其他非目标污点不受影响。
 
-没有快照时，不查询或修改 Node，不申请或续期 Lease，只处理可能遗留的 KNM Lease。快照非空且 Node 存在时，先取得 Lease 才能清理；非法的非空值不会按缺失处理。Node 不存在时直接处理遗留 Lease。清理、释放或 Finalizer 更新失败时保留 CR 并重试。删除事件不会立即取消已经运行的 Reconcile，也不能撤回已发出的 Eviction。
+没有快照时，不查询或修改 Node，不申请或续期 Lease，只处理可能遗留的 KNM Lease。快照非空且 Node 存在时，先取得 Lease 才能清理；非法的非空值不会按缺失处理。Node 不存在时直接处理遗留 Lease。清理、释放或 Finalizer 更新失败时保留 CR 并重试。删除事件不会立即取消已经运行的 Reconcile。每轮派发前通过 APIReader 直读 CR，发现 UID 变化、删除或 Finalizer 丢失时停止派发；直读与提交请求之间仍有竞争窗口。已被 API Server 接受的 Eviction 不可撤回。
 
 ## 5. Pod 驱逐机制
 
 ### 5.1 分批驱逐
 
-DrainManager 复用 `kubectl/pkg/drain` 的 Pod 过滤、Eviction 重试和终止等待逻辑，并增加批次管理及结果确认。
+DrainManager 仅复用 kubectl drain 的 Pod 过滤：正常 DaemonSet Pod 和 mirror Pod 仍受豁免，无控制器、孤立 DaemonSet 及使用 emptyDir 的 Pod 按原规则处理。长期 Terminating 不会被按时间跳过。
 
-| 配置 | 当前值 |
+| 配置 | 默认值 |
 | --- | --- |
-| 每批最大 Pod 数 | 默认 20，可通过 `--drain-batch-size` 配置 |
-| 批次 Context 超时 | 5 分钟 |
-| Eviction 错误重试延迟 | 2 秒 |
-| DaemonSet Pod | 忽略 |
-| 无控制器管理的 Pod / emptyDir Pod | 允许驱逐 |
-| GracePeriodSeconds | -1，沿用 Pod 配置 |
+| 每轮最多尝试的 Pod 数（`--drain-batch-size`） | 20 |
+| 每轮最多并发 Eviction 请求 | 5 |
+| 单次 Eviction 请求超时 | 5 秒 |
+| 驱逐阶段总预算 | 15 秒，其中 3 秒预留给最终观测 |
+| Pod 重试冷却 | 5 秒；若 API 建议更迟，则尊重该时间 |
 
-每轮先获取待驱逐 Pod，按 namespace/name 排序，选取不超过配置批次大小的首批 Pod 并发驱逐，再重新获取剩余清单。驱逐请求成功不等于 Pod 已消失，因此完成判断以可靠的实际观测为准。
+Pending Pod 按 namespace/name/UID 排序，从上一轮最后实际派发的位置向后扫描，跳过未到期的 Pod，到末尾后从头继续。游标和冷却在内存中按维护 CR 与节点的 UID 隔离；重启后直接重新查询集群状态。Terminating Pod 不占用批次或并发槽位。
 
-批次超时后，在父 Context 仍有效时重新查询剩余 Pod，保留部分成功的进度。5 分钟不是整个 Reconcile 的硬性时间上限；当前批次同步执行，仍可能占用 Worker，且稳定排序可能导致后续 Pod 长期等待。
+每轮驱逐 Context 从 Lease Work Context 派生，单个请求再设超时；取消或预算耗尽时停止派发并等待已启动的请求退出。最终 Pod List 使用剩余预算；未派发请求时复用初始观测。预算仅覆盖驱逐阶段，不是整个 Reconcile 的硬性上限，也不包含跨轮的 Pod 优雅终止时间。
 
 ### 5.2 Eviction API 与 PDB
 
-DrainClient 为 kubectl drain 增加三项能力：
+直接调用 `policy/v1` Eviction，携带 UID 前置条件，保留 Pod 的优雅终止语义。API 不可用时报告错误，不降级成 Pod DELETE，不移除 Pod Finalizer。接受请求并不代表 Pod 已删除；只有完整观测确认目标全部消失后才标记 Ready。
 
-- 将 Eviction API discovery 请求绑定到工作 Context。
-- 当 API Server 不支持有效的 Eviction 子资源时返回错误，禁止降级为 Pod DELETE；RBAC 也未授予 Pod DELETE 权限。
-- 记录相关的 4xx 驱逐拒绝错误（不含 NotFound），结合批次结束后的剩余 Pod 清单报告 `EvictionBlocked`。
-
-PDB 拒绝通常表现为 HTTP 429，但 429 也可能来自 API 限流，因此 `EvictionBlocked` 不等价于确定由 PDB 导致。当前不为每个 Pod 持久化独立拒绝原因，也不直接监听 PDB；约束解除后由既有重试继续驱逐。
-
-正常 DaemonSet Pod 和静态 Pod 的 mirror Pod 由 drain 规则豁免。`Force` 允许处理无控制器管理的 Pod，不表示绕过 PDB。
+PDB 拒绝和 API 限流都可能返回 HTTP 429，因此不是每条 `EvictionBlocked` 都来自 PDB。明确拒绝才计入 Blocked；网络异常、超时及服务端错误由实际清单确认。不监听 PDB，后续由 Watch 或定时协调重试。Lease 的申请、续约与释放时机不变。
 
 ## 6. Lease 协调机制
 
@@ -318,7 +314,7 @@ Lease 使用固定的 `node-maintenance` HolderIdentity，不区分 CR UID。此
 | Webhook APIReader | 不依赖本地 Informer Cache；Node 存在性校验与 CR 创建不是跨资源事务，Node 仍可能在校验后被删除 |
 | Controller Cache Get | 按主键查找维护 CR，缓存具有最终一致性 |
 | 节点 Lease | 协调遵循同一协议的组件，不约束外部操作，也不提供严格分布式互斥 |
-| 事件驱动 + 定期复查 | 提高发现状态变化的效率，但受缓存、队列和同步驱逐批次影响，不保证实时响应 |
+| 事件驱动 + 定期复查 | 提高发现状态变化的效率，但受缓存、队列和当前有界驱逐轮次影响，不保证实时响应 |
 | 分批驱逐 + Eviction API | 控制单批规模，遵守 PDB；PDB 可能长期阻塞驱逐，不保证维护一定完成或应用始终可用 |
 
 项目不负责实际节点检修、控制平面 quorum 安全、多节点维护编排或生产级强制隔离。

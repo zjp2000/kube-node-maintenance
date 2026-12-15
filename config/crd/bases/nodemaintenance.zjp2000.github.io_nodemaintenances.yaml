@@ -64,6 +64,30 @@ spec:
           status:
             description: NodeMaintenanceStatus defines the observed state of NodeMaintenance
             properties:
+              blockedEvictions:
+                description: BlockedEvictions is the subset of pending pods whose
+                  latest eviction was explicitly rejected.
+                items:
+                  properties:
+                    name:
+                      minLength: 1
+                      type: string
+                    namespace:
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID identifies the observed object. It may be absent
+                        in status written by older controllers.
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
               conditions:
                 description: Conditions represent the observed state of NodeMaintenance.
                 items:
@@ -134,8 +158,8 @@ spec:
                 - Uncordoned
                 type: string
               pendingEvictions:
-                description: PendingEvictions contains pods that are still waiting
-                  for eviction.
+                description: PendingEvictions contains evictable pods that have not
+                  entered deletion.
                 items:
                   properties:
                     name:
@@ -143,6 +167,34 @@ spec:
                       type: string
                     namespace:
                       minLength: 1
+                      type: string
+                    uid:
+                      description: UID identifies the observed object. It may be absent
+                        in status written by older controllers.
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
+              terminatingPods:
+                description: TerminatingPods contains evictable pods that are being
+                  deleted but still exist.
+                items:
+                  properties:
+                    name:
+                      minLength: 1
+                      type: string
+                    namespace:
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID identifies the observed object. It may be absent
+                        in status written by older controllers.
                       type: string
                   required:
                   - name

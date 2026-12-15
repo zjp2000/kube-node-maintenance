@@ -21,12 +21,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
@@ -57,6 +58,7 @@ type NodeMaintenanceReconciler struct {
 	LeaseManager   lease.Manager
 	Recorder       record.EventRecorder
 	DrainBatchSize int
+	schedules      drainSchedules
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -96,11 +98,15 @@ func maintenanceUpdateRequiresReconcile(e event.UpdateEvent) bool {
 func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	nm := &v1beta1.NodeMaintenance{}
 	if err := r.Get(ctx, req.NamespacedName, nm); err != nil {
+		if apiErrors.IsNotFound(err) {
+			r.schedules.forget(req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	deleting := !nm.DeletionTimestamp.IsZero()
 	if deleting {
+		r.schedules.forget(req.Name)
 		// A stale cache can miss the scheduling snapshot or still refer to a deleted CR.
 		latest := &v1beta1.NodeMaintenance{}
 		if err := r.APIReader.Get(ctx, req.NamespacedName, latest); err != nil {
@@ -127,11 +133,13 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 			return ctrl.Result{}, ctxErr
 		}
-		// Only an attempted drain schedules a requeue here. Lease contention bypasses finish.
-		drainAttempted := result.RequeueAfter > 0
-		applyMaintenanceObservation(nm, drain, drainAttempted, err)
-		if drainAttempted || nodeMissing {
-			err = nil // Preserve scheduled drain retries and the terminal missing-node behavior.
+		if errors.Is(err, errMaintenanceInactive) {
+			return ctrl.Result{RequeueAfter: DrainBatchRequeueInterval}, nil
+		}
+		applyMaintenanceObservation(nm, drain, err)
+		if nodeMissing {
+			r.schedules.forget(req.Name)
+			err = nil // Preserve the terminal missing-node behavior.
 		}
 		if statusErr := r.syncStatus(ctx, nm, before); statusErr != nil {
 			return ctrl.Result{}, errors.Join(err, statusErr)
@@ -144,13 +152,9 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return finish(ctrl.Result{}, err)
 	}
 	if !deleting {
-		initErr := initMaintenanceStatus(ctx, nm, manager)
-		// Report the initial inventory before the first batch can block.
+		initMaintenanceStatus(nm)
 		if err := r.syncStatus(ctx, nm, before); err != nil {
 			return ctrl.Result{}, err
-		}
-		if initErr != nil {
-			return ctrl.Result{RequeueAfter: DrainErrorRequeueInterval}, nil
 		}
 		nm.Status.DeepCopyInto(before)
 	}
@@ -188,13 +192,14 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, observeNodeGetError(err)
 		}
 		if latest.UID != node.UID {
+			r.schedules.forget(req.Name)
 			return ctrl.Result{}, fmt.Errorf("node %q was replaced while acquiring its lease", node.Name)
 		}
 		if deleting {
 			return ctrl.Result{}, r.clearNodeMaintenance(workCtx, latest, nm.Status.OriginalScheduling)
 		}
 		var next ctrl.Result
-		next, drain, err = r.reconcileMaintenance(workCtx, ctx, nm, latest, manager, before)
+		next, drain, err = r.reconcileMaintenance(workCtx, nm, latest, manager, before)
 		return next, err
 	})
 	result, err = finish(result, err)
@@ -223,7 +228,7 @@ func (r *NodeMaintenanceReconciler) finishDeletion(ctx context.Context, nm *v1be
 	return r.syncFinalizer(ctx, nm, false)
 }
 
-func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx, statusCtx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, manager *DrainManager, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, DrainResult, error) {
+func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, manager *DrainManager, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, DrainResult, error) {
 	if err := r.ensureOriginalScheduling(ctx, nm, node, before); err != nil {
 		return ctrl.Result{}, DrainResult{}, err
 	}
@@ -237,34 +242,17 @@ func (r *NodeMaintenanceReconciler) reconcileMaintenance(ctx, statusCtx context.
 	if err := r.syncCordon(ctx, node, true); err != nil {
 		return ctrl.Result{}, DrainResult{}, err
 	}
-	return reconcileDrain(ctx, manager, node.Name, func(pods []corev1.Pod) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !meta.IsStatusConditionTrue(nm.Status.Conditions, v1beta1.NodeMaintenanceReadyCondition) {
-			return nil
-		}
-		// Publish the newly discovered work even if this batch evicts all of it.
-		applyMaintenanceObservation(nm, DrainResult{PendingKnown: true, PendingPods: pods}, true, nil)
-		if err := r.syncStatus(statusCtx, nm, before); err != nil {
-			before.DeepCopyInto(&nm.Status)
-			return err
-		}
-		nm.Status.DeepCopyInto(before)
-		return nil
-	})
+	return r.reconcileDrain(ctx, nm, node, manager, before)
 }
 
 func createDrainer(mgrConfig *rest.Config, batchSize int) (*DrainManager, error) {
-	cs, err := kubernetes.NewForConfig(mgrConfig)
+	config := rest.CopyConfig(mgrConfig)
+	config.Wrap(func(next http.RoundTripper) http.RoundTripper { return evictionTransport{next} })
+	cs, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, err
 	}
-	return NewDrainManager(cs, DrainConfig{
-		BatchSize:          batchSize,
-		BatchTimeout:       DefaultDrainBatchTimeout,
-		EvictionRetryDelay: DefaultEvictionRetryDelay,
-	})
+	return NewDrainManager(cs, defaultDrainConfig(batchSize))
 }
 
 func (r *NodeMaintenanceReconciler) syncFinalizer(ctx context.Context, nm *v1beta1.NodeMaintenance, want bool) error {
@@ -349,23 +337,61 @@ func (r *NodeMaintenanceReconciler) clearNodeMaintenance(ctx context.Context, no
 	}
 }
 
-func reconcileDrain(ctx context.Context, manager *DrainManager, nodeName string, onPending func([]corev1.Pod) error) (ctrl.Result, DrainResult, error) {
-	var observeErr error
-	result, err := manager.drainNextBatch(ctx, nodeName, func(pods []corev1.Pod) error {
-		observeErr = onPending(pods)
-		return observeErr
+func (r *NodeMaintenanceReconciler) reconcileDrain(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, manager *DrainManager, before *v1beta1.NodeMaintenanceStatus) (ctrl.Result, DrainResult, error) {
+	start := time.Now()
+	schedule := r.schedules.take(nm.Name, nm.UID, node.UID, start)
+	result, err := manager.DrainOnce(ctx, node.Name, &schedule, func(roundCtx context.Context, observation DrainResult) error {
+		ready := readyCondition(&nm.Status)
+		if ready == nil || (ready.Status != metav1.ConditionTrue && ready.Reason != reasonInitializing) {
+			return nil
+		}
+		// Publish new work even if this round removes all of it.
+		applyMaintenanceObservation(nm, observation, nil)
+		if err := r.syncStatus(roundCtx, nm, before); err != nil {
+			before.DeepCopyInto(&nm.Status)
+			return err
+		}
+		nm.Status.DeepCopyInto(before)
+		return nil
+	}, func(dispatchCtx context.Context) error {
+		// The watch does not cancel an in-progress reconcile, and the cache may lag deletion.
+		var latest v1beta1.NodeMaintenance
+		err := r.APIReader.Get(dispatchCtx, client.ObjectKeyFromObject(nm), &latest)
+		if apiErrors.IsNotFound(err) || (err == nil && (latest.UID != nm.UID ||
+			!latest.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(&latest, v1beta1.NodeMaintenanceFinalizer))) {
+			return errMaintenanceInactive
+		}
+		return err
 	})
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctrl.Result{}, result, ctxErr
-	}
-	if observeErr != nil {
-		return ctrl.Result{}, DrainResult{}, observeErr
+	if !errors.Is(err, errMaintenanceInactive) {
+		r.schedules.save(nm.Name, nm.UID, node.UID, schedule, time.Now())
 	}
 	if err != nil {
-		return ctrl.Result{RequeueAfter: DrainErrorRequeueInterval}, result, err
+		return ctrl.Result{}, result, err
 	}
-	if !result.Completed {
-		return ctrl.Result{RequeueAfter: DrainBatchRequeueInterval}, result, nil
+	requeue := result.requeueAfter(time.Now())
+	log.FromContext(ctx).V(1).Info("Drain round finished", "node", node.Name, "maintenanceUID", nm.UID,
+		"pending", len(result.PendingPods), "terminating", len(result.TerminatingPods), "blocked", len(result.BlockedPods),
+		"attempted", result.Attempted, "accepted", result.Accepted, "elapsed", time.Since(start),
+		"inventoryKnown", result.InventoryKnown, "budgetExhausted", result.BudgetExhausted, "requeueAfter", requeue)
+	return ctrl.Result{RequeueAfter: requeue}, result, nil
+}
+
+func (r DrainResult) requeueAfter(now time.Time) time.Duration {
+	switch {
+	case !r.InventoryKnown || r.DispatchErr != nil:
+		return DrainErrorRequeueInterval
+	case r.Completed:
+		return maintenanceCheckInterval
 	}
-	return ctrl.Result{RequeueAfter: maintenanceCheckInterval}, result, nil
+	wait := DrainTerminatingRequeueInterval
+	if r.HasEligiblePending {
+		wait = DrainBatchRequeueInterval
+	} else if len(r.TerminatingPods) == 0 && !r.NextRetryAt.IsZero() {
+		return max(time.Millisecond, r.NextRetryAt.Sub(now))
+	}
+	if !r.NextRetryAt.IsZero() {
+		wait = min(wait, max(time.Millisecond, r.NextRetryAt.Sub(now)))
+	}
+	return wait
 }

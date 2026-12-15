@@ -52,7 +52,6 @@ var (
 	cancel       context.CancelFunc
 	fakeRecorder *record.FakeRecorder
 	r            *NodeMaintenanceReconciler
-	drainManager *DrainManager
 )
 
 func TestControllers(t *testing.T) {
@@ -107,8 +106,6 @@ var _ = BeforeSuite(func() {
 		DrainBatchSize: DefaultDrainBatchSize,
 	}
 	ctx, cancel = context.WithCancel(ctrl.SetupSignalHandler())
-	drainManager, err = createDrainer(cfg, DefaultDrainBatchSize)
-	Expect(err).NotTo(HaveOccurred())
 
 	err = r.SetupWithManager(k8sManager)
 	Expect(err).NotTo(HaveOccurred())

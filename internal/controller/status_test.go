@@ -35,7 +35,7 @@ func expectReady(g Gomega, nm *v1beta1.NodeMaintenance, status metav1.ConditionS
 
 func testPodRefs(names ...string) (refs []v1beta1.PodReference) {
 	for _, name := range names {
-		refs = append(refs, v1beta1.PodReference{Namespace: testNamespace, Name: name})
+		refs = append(refs, v1beta1.PodReference{Namespace: testNamespace, Name: name, UID: testPodUID(name)})
 	}
 	return refs
 }
@@ -81,17 +81,18 @@ func TestObservationRequiresConfirmedDrainAndLease(t *testing.T) {
 	nm := getTestNM(drainTestNode)
 	nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
 	nm.Status.PendingEvictions = testPodRefs("old-pod")
-	completed := DrainResult{PendingKnown: true, Completed: true}
-	applyMaintenanceObservation(nm, completed, false, nil)
+	completed := DrainResult{HasInventory: true, InventoryKnown: true, Completed: true}
+	applyMaintenanceObservation(nm, completed, nil)
+	completed.Started = true
 	g.Expect(nm.Status.Conditions).To(BeEmpty())
 	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("old-pod")))
 
-	applyMaintenanceObservation(nm, completed, true, leaseRenewalError{errors.New("lost")})
+	applyMaintenanceObservation(nm, completed, leaseRenewalError{errors.New("lost")})
 	expectReady(g, nm, metav1.ConditionUnknown, reasonLeaseLost)
 	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("old-pod")))
 	g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
 
-	applyMaintenanceObservation(nm, DrainResult{Completed: true}, true, nil)
+	applyMaintenanceObservation(nm, DrainResult{Started: true, Completed: true}, nil)
 	expectReady(g, nm, metav1.ConditionUnknown, reasonDrainError)
 	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("old-pod")))
 }
@@ -104,7 +105,7 @@ func TestPendingEvictionsSortsPodReferences(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "same"}},
 		{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "first"}},
 	}
-	updatePendingEvictions(&status, DrainResult{PendingKnown: true, PendingPods: pods})
+	updateDrainInventory(&status, DrainResult{HasInventory: true, PendingPods: pods})
 	g.Expect(status.PendingEvictions).To(Equal(GetPodRefList([]corev1.Pod{pods[2], pods[1], pods[0]})))
 }
 
@@ -171,22 +172,10 @@ func TestReconcileRetriesStatusInitialization(t *testing.T) {
 	g.Expect(nm.Annotations).To(BeEmpty())
 	g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
 	g.Expect(nm.Status.Conditions).To(BeEmpty())
-	g.Expect(server.lists.Load()).To(Equal(int32(1)))
+	g.Expect(server.lists.Load()).To(BeZero())
 	g.Expect(leaseRequests).To(BeZero())
 
-	failWrite, failList = false, true
-	result, err := r.Reconcile(ctx, req)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(result.RequeueAfter).To(Equal(DrainErrorRequeueInterval))
-	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-	ready := expectReady(g, nm, metav1.ConditionUnknown, reasonInitializationFailed)
-	g.Expect(ready.Message).To(ContainSubstring("cannot list pods"))
-	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("previous")))
-	g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
-	g.Expect(nm.Finalizers).To(BeEmpty())
-	g.Expect(leaseRequests).To(BeZero())
-
-	failList = false
+	failWrite = false
 	_, err = r.Reconcile(ctx, req)
 	g.Expect(err).To(MatchError(apiErr))
 	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
@@ -201,13 +190,23 @@ func TestReconcileRetriesStatusInitialization(t *testing.T) {
 	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 	expectReady(g, nm, metav1.ConditionUnknown, reasonReconcileError)
 	g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
-	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("pod-00")))
-	g.Expect(server.lists.Load()).To(Equal(int32(2)), "must not start drain when snapshot persistence fails")
+	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("previous")))
+	g.Expect(server.lists.Load()).To(BeZero(), "must not start drain when snapshot persistence fails")
 	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 	g.Expect(node.Spec.Unschedulable).To(BeFalse())
 	g.Expect(node.Spec.Taints).NotTo(ContainElement(drainTaint))
 
-	failSnapshot = false
+	failSnapshot, failList = false, true
+	result, err := r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(DrainErrorRequeueInterval))
+	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+	ready := expectReady(g, nm, metav1.ConditionUnknown, reasonDrainError)
+	g.Expect(ready.Message).To(ContainSubstring("cannot list pods"))
+	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("previous")))
+	g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
+
+	failList = false
 	result, err = r.Reconcile(ctx, req)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
@@ -284,7 +283,9 @@ func TestReconcileResumesFromPersistedSnapshot(t *testing.T) {
 	g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
 
 	phase = 1
-	restarted := *r // Keep the API state, not an in-flight Reconcile's state.
+	// Keep the API state, not the in-memory schedule.
+	restarted := &NodeMaintenanceReconciler{Client: r.Client, APIReader: r.APIReader, MgrConfig: r.MgrConfig,
+		LeaseManager: r.LeaseManager, Recorder: r.Recorder, DrainBatchSize: r.DrainBatchSize}
 	_, err = restarted.Reconcile(cordonCtx, req)
 	g.Expect(err).To(MatchError(context.Canceled))
 	g.Expect(patches).To(Equal(2))
@@ -292,7 +293,6 @@ func TestReconcileResumesFromPersistedSnapshot(t *testing.T) {
 	g.Expect(node.Spec.Unschedulable).To(BeTrue())
 
 	phase = 2
-	restarted = *r
 	for range 2 {
 		result, err := restarted.Reconcile(ctx, req)
 		g.Expect(err).NotTo(HaveOccurred())

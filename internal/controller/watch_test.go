@@ -140,7 +140,7 @@ func TestPodWatchPredicate(t *testing.T) {
 		change func(*corev1.Pod)
 		want   bool
 	}{
-		{"terminating", pod, func(p *corev1.Pod) { p.DeletionTimestamp = deletionTimestamp }, false},
+		{"terminating", pod, func(p *corev1.Pod) { p.DeletionTimestamp = deletionTimestamp }, true},
 		{"replacement", pod, func(p *corev1.Pod) { p.UID = "new" }, true},
 		{"owner references", pod, func(p *corev1.Pod) { p.OwnerReferences = []metav1.OwnerReference{{Name: "owner"}} }, true},
 		{"mirror annotation", pod, func(p *corev1.Pod) { p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "mirror"} }, true},
@@ -179,7 +179,7 @@ func TestPodWatchPredicate(t *testing.T) {
 		{"terminating and mirror value", mirror, func(p *corev1.Pod) {
 			p.DeletionTimestamp = deletionTimestamp
 			p.Annotations[corev1.MirrorPodAnnotationKey] = "new"
-		}, false},
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			updated := tc.old.DeepCopy()

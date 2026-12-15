@@ -21,6 +21,7 @@ package v1beta1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
@@ -61,6 +62,8 @@ type PodReference struct {
 	Namespace string `json:"namespace"`
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
+	// UID identifies the observed object. It may be absent in status written by older controllers.
+	UID types.UID `json:"uid,omitempty"`
 }
 
 // NodeMaintenanceStatus defines the observed state of NodeMaintenance
@@ -70,11 +73,23 @@ type NodeMaintenanceStatus struct {
 	// maintenance request has not modified the node. Once set, it is not changed.
 	OriginalScheduling SchedulingState `json:"originalScheduling,omitempty"`
 
-	// PendingEvictions contains pods that are still waiting for eviction.
+	// PendingEvictions contains evictable pods that have not entered deletion.
 	// +listType=map
 	// +listMapKey=namespace
 	// +listMapKey=name
 	PendingEvictions []PodReference `json:"pendingEvictions,omitempty"`
+
+	// TerminatingPods contains evictable pods that are being deleted but still exist.
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	TerminatingPods []PodReference `json:"terminatingPods,omitempty"`
+
+	// BlockedEvictions is the subset of pending pods whose latest eviction was explicitly rejected.
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	BlockedEvictions []PodReference `json:"blockedEvictions,omitempty"`
 
 	// Conditions represent the observed state of NodeMaintenance.
 	// +listType=map
