@@ -4,6 +4,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"reflect"
 	"time"
 
@@ -15,11 +16,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
+	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 	utils "github.com/zjp2000/kube-node-maintenance/pkg/utils"
 )
 
@@ -277,6 +281,39 @@ var _ = Describe("Node Maintenance", func() {
 				}, watchTimeout, defaultInterval).Should(Satisfy(apierrors.IsNotFound))
 			})
 		})
+		It("deletes a request still waiting on a foreign Lease without changing the node or evicting pods", func() {
+			foreign, err := lease.NewManager(k8sClient, "another-holder")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(foreign.RequestLease(ctx, nodeOne, LeaseDuration)).To(Succeed())
+			held, err := foreign.GetLease(ctx, nodeOne)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(k8sClient.Delete, ctx, held)
+			nm := getTestNM(nodeOne.Name)
+			Expect(k8sClient.Create(ctx, nm)).To(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed()) })
+			key := client.ObjectKeyFromObject(nm)
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
+				g.Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
+				g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
+			}, defaultTimeout, defaultInterval).Should(Succeed())
+
+			Expect(k8sClient.Delete(ctx, nm)).To(Succeed())
+			Eventually(func() error {
+				return k8sClient.Get(ctx, key, nm)
+			}, defaultTimeout, defaultInterval).Should(Satisfy(apierrors.IsNotFound))
+			current, err := foreign.GetLease(ctx, nodeOne)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(current.ResourceVersion).To(Equal(held.ResourceVersion))
+			node := &corev1.Node{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOne), node)).To(Succeed())
+			Expect(node.ResourceVersion).To(Equal(nodeOne.ResourceVersion))
+			for _, pod := range []*corev1.Pod{podOne, podTwo} {
+				latest := &corev1.Pod{}
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), latest)).To(Succeed())
+				Expect(latest.DeletionTimestamp.IsZero()).To(BeTrue())
+			}
+		})
 		When("the node was already cordoned", func() {
 			BeforeEach(func() {
 				nodeOne.Spec.Unschedulable = true
@@ -325,7 +362,8 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(maintenance.Status.OriginalScheduling).To(BeEmpty())
 				ready := expectReady(Default, maintenance, metav1.ConditionFalse, reasonNodeNotFound)
 				Expect(ready.Message).To(Equal(fmt.Sprintf("nodes %q not found", invalidNodeName)))
-				verifyEvent(corev1.EventTypeNormal, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)
+				Expect(maintenance.Finalizers).NotTo(ContainElement(v1beta1.NodeMaintenanceFinalizer))
+				verifyNoEvent(corev1.EventTypeNormal, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)
 				verifyEvent(corev1.EventTypeWarning, utils.EventReasonMaintenanceBlocked, ready.Message)
 				verifyNoEvent(corev1.EventTypeNormal, utils.EventReasonMaintenanceReady, messageMaintenanceActive)
 
@@ -395,6 +433,78 @@ var _ = Describe("Node Maintenance", func() {
 
 	})
 })
+
+var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode string) {
+	// Keep the suite controller out of the write race by giving only this Reconcile a Node.
+	nm := getTestNM("finalizer-race-node")
+	if mode == "deleting with another finalizer" {
+		nm.Finalizers = []string{"test/blocker"}
+	}
+	Expect(k8sClient.Create(ctx, nm)).To(Succeed())
+	key := client.ObjectKeyFromObject(nm)
+	DeferCleanup(func() {
+		if err := k8sClient.Get(ctx, key, nm); !apierrors.IsNotFound(err) {
+			Expect(err).NotTo(HaveOccurred())
+			nm.Finalizers = nil
+			Expect(k8sClient.Update(ctx, nm)).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nm))).To(Succeed())
+		}
+	})
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
+		expectReady(g, nm, metav1.ConditionFalse, reasonNodeNotFound)
+	}, defaultTimeout, defaultInterval).Should(Succeed())
+
+	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: r.Scheme})
+	Expect(err).NotTo(HaveOccurred())
+	attemptedWrite := false
+	reconciler := *r
+	reconciler.Client = interceptor.NewClient(cl, interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			attemptedWrite = true
+			if mode == "response lost after commit" {
+				Expect(cl.Update(ctx, obj, opts...)).To(Succeed())
+				return context.DeadlineExceeded
+			}
+			// Delete after the read but before the real API server handles the Update.
+			Expect(cl.Delete(ctx, nm)).To(Succeed())
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+	reconciler.MgrConfig = &rest.Config{Host: "https://test", Transport: leaseTestTransport(func(req *http.Request) (*http.Response, error) {
+		Expect(req.Method).To(Equal(http.MethodGet))
+		Expect(req.URL.Path).To(Equal("/api/v1/nodes/" + nm.Name))
+		return leaseTestResponse(http.StatusOK, getNode(nm.Name))
+	})}
+	reconciler.LeaseManager = fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
+		Fail("acquired a Lease without a confirmed Finalizer write")
+		return nil
+	}}
+	_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	Expect(attemptedWrite).To(BeTrue())
+	switch mode {
+	case "deleting with another finalizer":
+		Expect(err).To(Satisfy(apierrors.IsConflict))
+		Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
+		Expect(nm.DeletionTimestamp.IsZero()).To(BeFalse())
+		Expect(nm.Finalizers).To(Equal([]string{"test/blocker"}))
+	case "response lost after commit":
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+		Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
+		Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
+		Expect(nm.Status.OriginalScheduling).To(BeEmpty())
+		Expect(k8sClient.Delete(ctx, nm)).To(Succeed())
+		Eventually(func() error { return k8sClient.Get(ctx, key, nm) }, defaultTimeout, defaultInterval).
+			Should(Satisfy(apierrors.IsNotFound))
+	default:
+		Expect(err).To(Satisfy(apierrors.IsNotFound))
+		Expect(k8sClient.Get(ctx, key, nm)).To(Satisfy(apierrors.IsNotFound))
+	}
+},
+	Entry("when the CR was deleted", "deleted"),
+	Entry("when the CR was marked for deletion", "deleting with another finalizer"),
+	Entry("when the response was lost after the API server committed", "response lost after commit"),
+)
 
 // isTaintExist checks whether a node has a specific taint
 func isTaintExist(node *corev1.Node, key string, effect corev1.TaintEffect) bool {

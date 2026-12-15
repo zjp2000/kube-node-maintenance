@@ -99,6 +99,7 @@ var _ = BeforeSuite(func() {
 	// Create a ReconcileNodeMaintenance object with the scheme and fake client
 	r = &NodeMaintenanceReconciler{
 		Client:         k8sManager.GetClient(),
+		APIReader:      k8sManager.GetAPIReader(),
 		Scheme:         scheme.Scheme,
 		MgrConfig:      cfg,
 		LeaseManager:   leaseManager,

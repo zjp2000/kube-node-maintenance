@@ -137,7 +137,7 @@ kubectl delete nm maintenance-worker --timeout=5m
 kubectl get node maintenance-worker
 ```
 
-控制器清除本次维护设置，并依据维护前的调度状态恢复节点。原本已 cordon 的节点不会被自动 uncordon。
+如果请求已记录原始调度状态，控制器会在 Lease 保护下清除本次维护设置并恢复节点；原本已 cordon 的节点不会被自动 uncordon。如果请求还没有记录该状态（例如仍在等其他控制器释放 Lease），删除不会申请 Lease，也不会修改节点。控制器只释放 KNM 自己持有的 Lease，然后移除 Finalizer。
 
 若删除未完成，请检查 CR、节点、Lease 和控制器日志，不要直接移除 Finalizer 绕过清理。
 

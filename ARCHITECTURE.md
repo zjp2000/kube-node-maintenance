@@ -43,7 +43,7 @@ flowchart TB
 | Status 管理 | 维护前快照、观测结果与状态同步 | [status.go](internal/controller/status.go) |
 | Validating Webhook | 校验名称一致、创建时目标节点存在及目标节点不可变 | [internal/webhook/v1beta1](internal/webhook/v1beta1) |
 
-Controller 通过 Manager Cache 获取 CR 及完成事件映射；维护流程使用 client-go 直接读取目标 Node 和待驱逐 Pod，LeaseManager 使用独立的非缓存 Client。事件仅用于提示状态可能发生变化，实际维护操作以重新读取的资源状态为依据。
+Controller 通过 Manager Cache 获取 CR 及完成事件映射；发现 CR 正在删除时，通过 APIReader 重新读取 CR。维护流程使用 client-go 直接读取目标 Node 和待驱逐 Pod，LeaseManager 使用独立的非缓存 Client。事件仅用于提示状态可能发生变化，实际维护操作以重新读取的资源状态为依据。
 
 Webhook 校验 CREATE / UPDATE 请求，不拦截 DELETE。创建时先校验 `spec.nodeName` 非空且等于 `metadata.name`，再通过 `APIReader` 携带准入请求的 Context 直接向 API Server 查询 Node。更新时检查名称约束并禁止修改 `spec.nodeName`，不查询 Node，因此即使节点已删除，仍可更新 CR 或清理 Finalizer。
 
@@ -70,7 +70,7 @@ CR 的唯一性由 API Server 保证，而不是由 Webhook 查询其他 CR 保�
 | `pendingEvictions` | 最近一次可靠确认的剩余待驱逐 Pod（namespace/name） |
 | `conditions` | 维护目标的观测结果，当前使用 Ready Condition |
 
-`originalScheduling` 在单个 CR 生命周期内只采集一次。字段缺失表示本次请求尚未持久化快照，也未执行节点修改。
+`originalScheduling` 在单个 CR 生命周期内只采集一次。字段缺失表示本次请求尚未持久化快照，也未执行节点修改；字段非空表示节点可能已经被修改，即使控制器可能在写入快照后立即退出。
 
 `pendingEvictions` 不是驱逐历史，也不是专门的 PDB 阻塞清单；观测失败时保留上一轮可靠结果，避免将未知误判为空。
 
@@ -143,8 +143,9 @@ Pod / Node 事件通过 Manager Cache 按节点名直接 Get 同名维护 CR，�
 ```mermaid
 flowchart TD
     A[读取 NodeMaintenance] --> B{正在删除?}
-    B -->|否| C[确保 Finalizer / 初始化 Status]
-    C --> D[读取 Node / 申请 Lease]
+    B -->|否| C[初始化并持久化 Status / 读取 Node]
+    C --> P[确保 Finalizer 已持久化]
+    P --> D[申请 Lease]
     D --> E{获得 Lease?}
     E -->|被占用| R[定时重试]
     E -->|是| F[续期保护 / 重新读取 Node 并校验 UID]
@@ -164,8 +165,8 @@ flowchart TD
 
 ### 4.1 进入维护
 
-1. 确保 Finalizer 已写入，初始化待驱逐 Pod 清单和 Ready Condition。
-2. 读取 Node 并申请节点维护 Lease；启动续期保护，再次读取 Node 并校验 UID，防止申请期间节点被替换。
+1. 初始化并持久化待驱逐 Pod 清单和 Ready Condition，然后读取 Node。初始化失败或读取不到 Node 时不添加 Finalizer。
+2. 使用带 ResourceVersion 的更新确保 Finalizer 已持久化，成功后才申请 Lease。获得 Lease 后启动续期保护，再次读取 Node 并校验 UID，防止申请期间节点被替换。
 3. 若尚未持久化 `originalScheduling`，记录最新 Node 的 `spec.unschedulable`。快照写入失败时中止本轮节点操作。
 4. 同步 `node.kubernetes.io/unschedulable:NoSchedule` 和 `nodemaintenance.zjp2000.github.io/drain:NoSchedule` 污点，再设置 `spec.unschedulable=true`。
 5. 执行一个驱逐批次，根据重新观测的结果更新 Status 并安排后续协调。
@@ -182,14 +183,16 @@ Cordon 与 NoSchedule 不能阻止所有 Pod 进入节点。直接指定 `spec.n
 
 ### 4.3 退出维护
 
-删除 CR 时，API Server 设置 `deletionTimestamp`。控制器通过 `foregroundDeleteNodeMaintenance` Finalizer 保留 CR，直到清理完成。
+删除带 Finalizer 的 CR 时，API Server 设置 `deletionTimestamp`。控制器重新读取 CR，只有 UID 与缓存对象一致且仍有 `foregroundDeleteNodeMaintenance` Finalizer 时才清理。
 
 ```mermaid
 flowchart TD
-    A[发现 deletionTimestamp] --> B{存在自身 Finalizer?}
+    A[发现 deletionTimestamp / 直接读取 CR] --> B{UID 一致且存在自身 Finalizer?}
     B -->|否| Z[返回]
-    B -->|是| C{Node 存在?}
-    C -->|否| H[检查并释放自身持有的遗留 Lease]
+    B -->|是| S{OriginalScheduling 非空?}
+    S -->|否| H[检查并释放自身持有的遗留 Lease]
+    S -->|是| C{Node 存在?}
+    C -->|否| H
     C -->|是| D[申请 Lease 并启动续期保护]
     D -->|被占用| R[保留 Finalizer / 重试]
     D -->|成功| E[按快照清理节点]
@@ -208,7 +211,7 @@ flowchart TD
 
 原本可调度的节点先 uncordon，再移除对应污点，以避免节点控制器重新添加标准污点。其他非目标污点不受影响。
 
-节点存在时，删除流程需要先取得 Lease，即使没有快照；节点不存在时直接处理遗留 Lease。清理、释放或 Finalizer 更新失败时保留 CR 并重试。删除事件不会立即取消已经运行的 Reconcile，也不能撤回已发出的 Eviction。
+没有快照时，不查询或修改 Node，不申请或续期 Lease，只处理可能遗留的 KNM Lease。快照非空且 Node 存在时，先取得 Lease 才能清理；非法的非空值不会按缺失处理。Node 不存在时直接处理遗留 Lease。清理、释放或 Finalizer 更新失败时保留 CR 并重试。删除事件不会立即取消已经运行的 Reconcile，也不能撤回已发出的 Eviction。
 
 ## 5. Pod 驱逐机制
 
@@ -295,7 +298,9 @@ sequenceDiagram
 
 ### 6.3 Lease 释放
 
-退出维护时，节点清理完成并结束续期任务后检查 Lease。不存在或不属于本控制器时无需删除；属于本控制器时使用 UID 和 ResourceVersion 前置条件删除，防止读取后 Lease 被替换或接管时误删。
+退出维护时，在完成必要的节点清理并停止续期后检查 Lease。Lease 不存在、没有持有者或属于其他控制器时，不删除也不接管，即使它已过期。属于 KNM 时使用 UID 和 ResourceVersion 前置条件删除，防止读取后 Lease 被替换或接管时误删；冲突时保留 Finalizer 并重试。
+
+Lease 使用固定的 `node-maintenance` HolderIdentity，不区分 CR UID。此模型依赖同节点单一维护请求、其他控制器不复用该身份，以及多副本 KNM 通过 Leader Election 保持单活。
 
 ## 7. 一致性与设计权衡
 

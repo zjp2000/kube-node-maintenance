@@ -50,6 +50,7 @@ const maintenanceCheckInterval = time.Minute
 // NodeMaintenanceReconciler reconciles a NodeMaintenance object
 type NodeMaintenanceReconciler struct {
 	client.Client
+	APIReader      client.Reader
 	Scheme         *runtime.Scheme
 	MgrConfig      *rest.Config
 	LeaseManager   lease.Manager
@@ -97,6 +98,23 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	deleting := !nm.DeletionTimestamp.IsZero()
+	if deleting {
+		// A stale cache can miss the scheduling snapshot or still refer to a deleted CR.
+		latest := &v1beta1.NodeMaintenance{}
+		if err := r.APIReader.Get(ctx, req.NamespacedName, latest); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if latest.UID != nm.UID || !controllerutil.ContainsFinalizer(latest, v1beta1.NodeMaintenanceFinalizer) {
+			return ctrl.Result{}, nil
+		}
+		nm = latest
+		if nm.Status.OriginalScheduling == "" {
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nm.Spec.NodeName}}
+			return ctrl.Result{}, r.finishDeletion(ctx, nm, node)
+		}
+	}
+
 	before := nm.Status.DeepCopy()
 	var drain DrainResult
 	finish := func(result ctrl.Result, err error) (ctrl.Result, error) {
@@ -118,15 +136,6 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, errors.Join(err, statusErr)
 		}
 		return result, err
-	}
-
-	deleting := !nm.DeletionTimestamp.IsZero()
-	if deleting {
-		if !controllerutil.ContainsFinalizer(nm, v1beta1.NodeMaintenanceFinalizer) {
-			return ctrl.Result{}, nil
-		}
-	} else if err := r.syncFinalizer(ctx, nm, true); err != nil {
-		return ctrl.Result{}, err
 	}
 
 	manager, err := createDrainer(r.MgrConfig, r.DrainBatchSize)
@@ -156,6 +165,12 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return finish(ctrl.Result{}, observeNodeGetError(err))
 	}
 
+	if !deleting {
+		// Persist the finalizer before acquiring a Lease that deletion may need to release.
+		if err := r.syncFinalizer(ctx, nm, true); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if err := r.acquireLease(ctx, node); err != nil {
 		if leaseAlreadyHeld(err) {
 			return ctrl.Result{RequeueAfter: LeaseAcquireRetryInterval}, nil

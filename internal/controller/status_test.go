@@ -161,16 +161,11 @@ func TestReconcileRetriesStatusInitialization(t *testing.T) {
 	g.Expect(err).To(MatchError(apiErr))
 	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 	g.Expect(nm.Finalizers).To(BeEmpty())
-	g.Expect(server.lists.Load()).To(BeZero())
-
-	failFinalizer = false
-	_, err = r.Reconcile(ctx, req)
-	g.Expect(err).To(MatchError(apiErr))
-	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-	g.Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
 	g.Expect(nm.Annotations).To(BeEmpty())
 	g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
 	g.Expect(nm.Status.Conditions).To(BeEmpty())
+	g.Expect(server.lists.Load()).To(Equal(int32(1)))
+	g.Expect(leaseRequests).To(BeZero())
 
 	failWrite, failList = false, true
 	result, err := r.Reconcile(ctx, req)
@@ -181,9 +176,18 @@ func TestReconcileRetriesStatusInitialization(t *testing.T) {
 	g.Expect(ready.Message).To(ContainSubstring("cannot list pods"))
 	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("previous")))
 	g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
+	g.Expect(nm.Finalizers).To(BeEmpty())
 	g.Expect(leaseRequests).To(BeZero())
 
 	failList = false
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).To(MatchError(apiErr))
+	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+	expectReady(g, nm, metav1.ConditionUnknown, reasonInitializing)
+	g.Expect(nm.Finalizers).To(BeEmpty())
+	g.Expect(leaseRequests).To(BeZero())
+
+	failFinalizer = false
 	_, err = r.Reconcile(ctx, req)
 	g.Expect(errors.Is(err, apiErr)).To(BeTrue())
 	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
@@ -324,6 +328,7 @@ func TestReconcilePreservesInventoryOnNodeGetError(t *testing.T) {
 				g.Expect(apiErrors.IsForbidden(err)).To(BeTrue())
 			}
 			g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+			g.Expect(nm.Finalizers).To(BeEmpty())
 			ready := expectReady(g, nm, tc.status, tc.reason)
 			g.Expect(ready.Message).To(Equal(tc.err.Error()))
 			g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("old-pod")))

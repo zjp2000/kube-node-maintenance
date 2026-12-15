@@ -209,6 +209,7 @@ func main() {
 
 	if err := (&controller.NodeMaintenanceReconciler{
 		Client:         mgr.GetClient(),
+		APIReader:      mgr.GetAPIReader(),
 		Scheme:         mgr.GetScheme(),
 		MgrConfig:      mgr.GetConfig(),
 		LeaseManager:   leaseManager,

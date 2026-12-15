@@ -8,7 +8,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	coordv1 "k8s.io/api/coordination/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -25,6 +29,31 @@ func (m fakeLeaseManager) RequestLease(ctx context.Context, obj client.Object, d
 func (m fakeLeaseManager) GetLease(ctx context.Context, obj client.Object) (*coordv1.Lease, error) {
 	return m.get(ctx, obj)
 }
+
+var _ = It("does not delete a Lease taken over after the ownership check", func() {
+	node := getNode("lease-takeover-node")
+	Expect(k8sClient.Create(ctx, node)).To(Succeed())
+	DeferCleanup(k8sClient.Delete, ctx, node)
+	Expect(r.LeaseManager.RequestLease(ctx, node, LeaseDuration)).To(Succeed())
+	held, err := r.LeaseManager.GetLease(ctx, node)
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(k8sClient.Delete, ctx, held)
+
+	reconciler := *r
+	reconciler.LeaseManager = fakeLeaseManager{get: func(ctx context.Context, obj client.Object) (*coordv1.Lease, error) {
+		before, err := r.LeaseManager.GetLease(ctx, obj)
+		Expect(err).NotTo(HaveOccurred())
+		taken := before.DeepCopy()
+		taken.Spec.HolderIdentity = ptr.To("another-holder")
+		Expect(k8sClient.Update(ctx, taken)).To(Succeed())
+		return before, nil
+	}}
+	Expect(reconciler.releaseLease(ctx, node)).To(Satisfy(apiErrors.IsConflict))
+	Expect(r.releaseLease(ctx, node)).To(Succeed())
+	current, err := r.LeaseManager.GetLease(ctx, node)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(current.Spec.HolderIdentity).To(Equal(ptr.To("another-holder")))
+})
 
 func TestLeaseRenewal(t *testing.T) {
 	lost := errors.New("lease update failed")
