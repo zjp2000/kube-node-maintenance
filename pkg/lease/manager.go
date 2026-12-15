@@ -79,7 +79,11 @@ func createLeaseNs(cl client.Client, leaseNsName string) error {
 			Name: leaseNsName,
 		},
 	}
-	return cl.Create(context.Background(), ns)
+	err := cl.Create(context.Background(), ns)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
 }
 
 // NewManager initializes the namespace and creates a lease manager for the holder.

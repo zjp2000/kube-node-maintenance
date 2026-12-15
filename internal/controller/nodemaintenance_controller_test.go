@@ -457,18 +457,36 @@ var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode
 
 	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: r.Scheme})
 	Expect(err).NotTo(HaveOccurred())
-	attemptedWrite := false
+	patches, requests := 0, 0
+	before := nm.DeepCopy()
 	reconciler := *r
 	reconciler.Client = interceptor.NewClient(cl, interceptor.Funcs{
-		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			attemptedWrite = true
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			if mode == "concurrent metadata" {
+				if patches == 1 {
+					latest := nm.DeepCopy()
+					latest.Annotations = map[string]string{"test/concurrent": "keep"}
+					latest.Finalizers = []string{"test/blocker"}
+					Expect(cl.Update(ctx, latest)).To(Succeed())
+					err := cl.Patch(ctx, obj, patch, opts...)
+					Expect(err).To(Satisfy(apierrors.IsConflict))
+					return err
+				}
+				return cl.Patch(ctx, obj, patch, opts...)
+			}
+			Expect(patches).To(Equal(1), "must not patch again after deletion or a lost response")
 			if mode == "response lost after commit" {
-				Expect(cl.Update(ctx, obj, opts...)).To(Succeed())
+				Expect(cl.Patch(ctx, obj, patch, opts...)).To(Succeed())
 				return context.DeadlineExceeded
 			}
-			// Delete after the read but before the real API server handles the Update.
+			// Delete after the read but before the real API server handles the Patch.
 			Expect(cl.Delete(ctx, nm)).To(Succeed())
-			return cl.Update(ctx, obj, opts...)
+			err := cl.Patch(ctx, obj, patch, opts...)
+			if mode == "deleting with another finalizer" {
+				Expect(err).To(Satisfy(apierrors.IsConflict))
+			}
+			return err
 		},
 	})
 	reconciler.MgrConfig = &rest.Config{Host: "https://test", Transport: leaseTestTransport(func(req *http.Request) (*http.Response, error) {
@@ -477,14 +495,29 @@ var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode
 		return leaseTestResponse(http.StatusOK, getNode(nm.Name))
 	})}
 	reconciler.LeaseManager = fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
-		Fail("acquired a Lease without a confirmed Finalizer write")
-		return nil
+		Expect(mode).To(Equal("concurrent metadata"), "acquired a Lease without a confirmed Finalizer write")
+		requests++
+		return lease.AlreadyHeldError{}
 	}}
-	_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	Expect(attemptedWrite).To(BeTrue())
+	result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	if mode != "concurrent metadata" {
+		Expect(patches).To(Equal(1))
+		Expect(requests).To(BeZero())
+	}
 	switch mode {
+	case "concurrent metadata":
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(LeaseAcquireRetryInterval))
+		Expect(requests).To(Equal(1))
+		Expect(patches).To(Equal(2))
+		Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
+		Expect(nm.Finalizers).To(ConsistOf("test/blocker", v1beta1.NodeMaintenanceFinalizer))
+		Expect(nm.Annotations).To(HaveKeyWithValue("test/concurrent", "keep"))
+		Expect(nm.Spec).To(Equal(before.Spec))
+		Expect(nm.Status).To(Equal(before.Status))
 	case "deleting with another finalizer":
-		Expect(err).To(Satisfy(apierrors.IsConflict))
+		Expect(err).To(MatchError(ContainSubstring("is being deleted")))
+		Expect(apierrors.IsConflict(err)).To(BeFalse())
 		Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
 		Expect(nm.DeletionTimestamp.IsZero()).To(BeFalse())
 		Expect(nm.Finalizers).To(Equal([]string{"test/blocker"}))
@@ -504,6 +537,7 @@ var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode
 	Entry("when the CR was deleted", "deleted"),
 	Entry("when the CR was marked for deletion", "deleting with another finalizer"),
 	Entry("when the response was lost after the API server committed", "response lost after commit"),
+	Entry("when another controller changed Finalizers and Annotations", "concurrent metadata"),
 )
 
 // isTaintExist checks whether a node has a specific taint

@@ -41,7 +41,7 @@ func TestReconcileDeletionWithoutSnapshot(t *testing.T) {
 		{name: "Lease delete fails", holder: LeaseHolderIdentity, fault: "delete", retry: true},
 		{name: "Lease was deleted concurrently", holder: LeaseHolderIdentity, fault: "gone"},
 		{name: "Lease changed holders", holder: LeaseHolderIdentity, fault: "takeover", retry: true},
-		{name: "Finalizer update fails after Lease deletion", holder: LeaseHolderIdentity, fault: "finalizer", retry: true},
+		{name: "Finalizer patch fails after Lease deletion", holder: LeaseHolderIdentity, fault: "finalizer", retry: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -96,12 +96,12 @@ func TestReconcileDeletionWithoutSnapshot(t *testing.T) {
 						}
 						return cl.Delete(ctx, obj, opts...)
 					},
-					Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 						if fault == "finalizer" {
 							g.Expect(apiErrors.IsNotFound(cl.Get(ctx, leaseKey, &coordv1.Lease{}))).To(BeTrue())
 							return apiErr
 						}
-						return cl.Update(ctx, obj, opts...)
+						return cl.Patch(ctx, obj, patch, opts...)
 					},
 					SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
 						t.Fatal("fast deletion must not update Status")
@@ -246,10 +246,13 @@ func expectNoDrainAPICalls(t *testing.T, r *NodeMaintenanceReconciler) {
 			}
 			return cl.Get(ctx, key, obj, opts...)
 		},
-		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
-			err := errors.New("unexpected Node patch")
-			t.Error(err)
-			return err
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.Node); ok {
+				err := errors.New("unexpected Node patch")
+				t.Error(err)
+				return err
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
 		},
 	})
 }

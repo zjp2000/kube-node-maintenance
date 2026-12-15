@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -17,22 +16,23 @@ var drainTaint = corev1.Taint{Key: drainTaintKey, Effect: corev1.TaintEffectNoSc
 var nodeUnschedulableTaint = corev1.Taint{Key: nodeUnschedulableTaintKey, Effect: corev1.TaintEffectNoSchedule}
 
 func (r *NodeMaintenanceReconciler) syncTaints(ctx context.Context, node *corev1.Node, want bool, targets ...corev1.Taint) error {
-	taints := slices.Clone(node.Spec.Taints)
-	for _, taint := range targets {
-		matches := func(existing corev1.Taint) bool { return taint.MatchTaint(&existing) }
-		if want {
-			if !slices.ContainsFunc(taints, matches) {
-				taints = append(taints, taint)
+	_, err := r.patchNodeWithRetry(ctx, node, func(latest *corev1.Node) bool {
+		taints := slices.Clone(latest.Spec.Taints)
+		for _, taint := range targets {
+			matches := func(existing corev1.Taint) bool { return taint.MatchTaint(&existing) }
+			if want {
+				if !slices.ContainsFunc(taints, matches) {
+					taints = append(taints, taint)
+				}
+			} else {
+				taints = slices.DeleteFunc(taints, matches)
 			}
-		} else {
-			taints = slices.DeleteFunc(taints, matches)
 		}
-	}
-	if len(taints) == len(node.Spec.Taints) {
-		return nil
-	}
-	// A merge patch replaces the taint list; require the version we read.
-	patch := client.MergeFromWithOptions(node.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	node.Spec.Taints = taints
-	return r.Patch(ctx, node, patch)
+		if len(taints) == len(latest.Spec.Taints) {
+			return false
+		}
+		latest.Spec.Taints = taints
+		return true
+	})
+	return err
 }

@@ -116,27 +116,34 @@ func TestReconcileRetriesStatusInitialization(t *testing.T) {
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 	apiErr := errors.New("API unavailable")
 	failFinalizer, failWrite, failList, failSnapshot := true, true, false, true
-	leaseRequests := 0
+	leaseRequests, snapshotWrites := 0, 0
+	conflict := apiErrors.NewConflict(schema.GroupResource{Group: v1beta1.GroupVersion.Group, Resource: "nodemaintenances"}, nm.Name, errors.New("status changed"))
 	lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
 		leaseRequests++
 		return nil
 	}}
 	r := newLeaseTestReconciler(t, lm, interceptor.Funcs{
-		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if failFinalizer {
-				return apiErr
-			}
-			return cl.Update(ctx, obj, opts...)
-		},
 		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*v1beta1.NodeMaintenance); ok {
+				if failFinalizer {
+					return apiErr
+				}
+				return cl.Patch(ctx, obj, patch, opts...)
+			}
 			if failSnapshot {
 				t.Error("node patch attempted before saving the snapshot")
 			}
 			return cl.Patch(ctx, obj, patch, opts...)
 		},
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-			if failWrite || (failSnapshot && obj.(*v1beta1.NodeMaintenance).Status.OriginalScheduling == v1beta1.SchedulingUncordoned) {
+			g.Expect(sub).To(Equal("status"))
+			g.Expect((&client.SubResourceUpdateOptions{}).ApplyOptions(opts).UpdateOptions.FieldValidation).To(Equal(metav1.FieldValidationStrict))
+			if failWrite {
 				return apiErr
+			}
+			if failSnapshot && obj.(*v1beta1.NodeMaintenance).Status.OriginalScheduling != "" {
+				snapshotWrites++
+				return conflict
 			}
 			return cl.SubResource(sub).Update(ctx, obj, opts...)
 		},
@@ -189,7 +196,8 @@ func TestReconcileRetriesStatusInitialization(t *testing.T) {
 
 	failFinalizer = false
 	_, err = r.Reconcile(ctx, req)
-	g.Expect(errors.Is(err, apiErr)).To(BeTrue())
+	g.Expect(errors.Is(err, conflict)).To(BeTrue())
+	g.Expect(snapshotWrites).To(Equal(1), "snapshot Conflict must not be retried locally")
 	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 	expectReady(g, nm, metav1.ConditionUnknown, reasonReconcileError)
 	g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
@@ -243,11 +251,15 @@ func TestReconcileResumesFromPersistedSnapshot(t *testing.T) {
 			return cl.SubResource(sub).Update(ctx, obj, opts...)
 		},
 		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			node, ok := obj.(*corev1.Node)
+			if !ok {
+				return cl.Patch(ctx, obj, patch, opts...)
+			}
 			patches++
-			if err := cl.Patch(ctx, obj, patch, opts...); err != nil {
+			if err := cl.Patch(ctx, node, patch, opts...); err != nil {
 				return err
 			}
-			if phase == 1 && obj.(*corev1.Node).Spec.Unschedulable {
+			if phase == 1 && node.Spec.Unschedulable {
 				stopAfterCordon()
 			}
 			return nil

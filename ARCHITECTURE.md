@@ -129,7 +129,9 @@ Pod / Node 事件通过 Manager Cache 按节点名直接 Get 同名维护 CR，�
 
 | 场景 | 后续处理 |
 | --- | --- |
-| Lease 被其他有效持有者占用 | 5 秒后重试，不阻塞 Worker 等待 |
+| Lease 被其他有效持有者占用，或创建时返回 AlreadyExists | 5 秒后重新申请并检查持有者，不阻塞 Worker 等待 |
+| Node Taints、Cordon 或 CR Finalizer Patch 冲突 | 本轮使用 `RetryOnConflict(DefaultRetry)` 有限重试；耗尽后返回 error |
+| Status（含原始调度快照）更新、Lease 更新或删除冲突 | 返回 error，由下一轮 Reconcile 重新读取并判断 |
 | 一批驱逐完成但仍有剩余 Pod，无错误 | 1 秒后重试 |
 | 初始化或排空失败 | 5 秒后重试 |
 | 维护就绪 | 1 分钟后复查 |
@@ -166,12 +168,13 @@ flowchart TD
 ### 4.1 进入维护
 
 1. 初始化并持久化待驱逐 Pod 清单和 Ready Condition，然后读取 Node。初始化失败或读取不到 Node 时不添加 Finalizer。
-2. 使用带 ResourceVersion 的更新确保 Finalizer 已持久化，成功后才申请 Lease。获得 Lease 后启动续期保护，再次读取 Node 并校验 UID，防止申请期间节点被替换。
+2. 使用带 ResourceVersion 的 Patch 确保 Finalizer 已持久化，成功后才申请 Lease。获得 Lease 后启动续期保护，再次读取 Node 并校验 UID，防止申请期间节点被替换。
 3. 若尚未持久化 `originalScheduling`，记录最新 Node 的 `spec.unschedulable`。快照写入失败时中止本轮节点操作。
 4. 同步 `node.kubernetes.io/unschedulable:NoSchedule` 和 `nodemaintenance.zjp2000.github.io/drain:NoSchedule` 污点，再设置 `spec.unschedulable=true`。
 5. 执行一个驱逐批次，根据重新观测的结果更新 Status 并安排后续协调。
 
-快照必须先于节点修改持久化，否则控制器在 cordon 后重启，可能无法区分节点原本的调度状态。节点更新使用带 ResourceVersion 的乐观锁 Patch，冲突时重新协调。
+快照必须先于节点修改持久化，否则控制器在 cordon 后重启，可能无法区分节点原本的调度状态。
+Node 和 Finalizer 的每次 Patch 尝试都通过 APIReader 直读资源，校验 UID，再根据最新内容构造带 ResourceVersion 的乐观锁 Patch。Node 操作始终使用 Lease 保护的 `workCtx`；Finalizer 还要求 Generation、Status 和删除状态满足本轮操作前提，否则返回错误，由下一轮重新判断。
 
 ### 4.2 持续维护
 
@@ -260,7 +263,7 @@ PDB 拒绝通常表现为 HTTP 429，但 429 也可能来自 API 限流，因此
 | 竞争重试间隔 | 5 秒 |
 | 续期间隔 | 10 分钟 |
 
-LeaseManager 根据 HolderIdentity、RenewTime 和 LeaseDurationSeconds 判断持有关系。不存在时创建，自己持有时按需续期，其他持有者过期后尝试接管；被其他有效持有者占用时返回 `AlreadyHeldError`，由 Reconcile 定时重试。
+LeaseManager 根据 HolderIdentity、RenewTime 和 LeaseDurationSeconds 判断持有关系。不存在时创建，自己持有时按需续期，其他持有者过期后尝试接管；被其他有效持有者占用时返回 `AlreadyHeldError`。申请时遇到 Lease 创建竞争（`AlreadyExists`）也不视为获得 Lease；续期时遇到该错误则取消本轮工作。只有初始化 Lease Namespace 时将 `AlreadyExists` 视为成功。
 
 ### 6.2 Lease 续期与 Context 取消
 

@@ -3,9 +3,24 @@ package controller
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 )
+
+func retryPatchOnConflict(attempt func() error) error {
+	var lastErr error
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		lastErr = attempt()
+		return lastErr
+	})
+	// client-go can replace cancellation or a deadline error with the previous Conflict (or nil).
+	if wait.Interrupted(lastErr) {
+		return lastErr
+	}
+	return err
+}
 
 // ContainsString checks if the string array contains the given string.
 func ContainsString(slice []string, s string) bool {

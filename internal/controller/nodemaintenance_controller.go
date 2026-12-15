@@ -24,6 +24,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -172,7 +173,7 @@ func (r *NodeMaintenanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 	if err := r.acquireLease(ctx, node); err != nil {
-		if leaseAlreadyHeld(err) {
+		if leaseAlreadyHeld(err) || apiErrors.IsAlreadyExists(err) {
 			return ctrl.Result{RequeueAfter: LeaseAcquireRetryInterval}, nil
 		}
 		return finish(ctrl.Result{}, fmt.Errorf("acquire lease: %w", err))
@@ -267,35 +268,63 @@ func createDrainer(mgrConfig *rest.Config, batchSize int) (*DrainManager, error)
 }
 
 func (r *NodeMaintenanceReconciler) syncFinalizer(ctx context.Context, nm *v1beta1.NodeMaintenance, want bool) error {
-	if want {
-		if !controllerutil.AddFinalizer(nm, v1beta1.NodeMaintenanceFinalizer) {
-			return nil
+	key, uid, generation := client.ObjectKeyFromObject(nm), nm.UID, nm.Generation
+	status := nm.Status.DeepCopy()
+	patched := false
+	err := retryPatchOnConflict(func() error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	} else if !controllerutil.RemoveFinalizer(nm, v1beta1.NodeMaintenanceFinalizer) {
+		latest := &v1beta1.NodeMaintenance{}
+		if err := r.APIReader.Get(ctx, key, latest); err != nil {
+			if !want && apiErrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		switch {
+		case latest.UID != uid:
+			return fmt.Errorf("NodeMaintenance %q was replaced", key.Name)
+		case want && !latest.DeletionTimestamp.IsZero():
+			return fmt.Errorf("NodeMaintenance %q is being deleted", key.Name)
+		case !want && latest.DeletionTimestamp.IsZero():
+			return fmt.Errorf("NodeMaintenance %q is not being deleted", key.Name)
+		case latest.Generation != generation:
+			return fmt.Errorf("NodeMaintenance %q generation changed", key.Name)
+		case !equality.Semantic.DeepEqual(*status, latest.Status):
+			return fmt.Errorf("NodeMaintenance %q status changed", key.Name)
+		}
+
+		before := latest.DeepCopy()
+		var modified bool
+		if want {
+			modified = controllerutil.AddFinalizer(latest, v1beta1.NodeMaintenanceFinalizer)
+		} else {
+			modified = controllerutil.RemoveFinalizer(latest, v1beta1.NodeMaintenanceFinalizer)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if modified {
+			patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
+			if err := r.Patch(ctx, latest, patch); err != nil {
+				if !want && apiErrors.IsNotFound(err) {
+					return nil
+				}
+				return err
+			}
+			patched = true
+		}
+		latest.DeepCopyInto(nm)
 		return nil
-	}
-	if err := r.Update(ctx, nm); err != nil {
+	})
+	if err != nil || !patched {
 		return err
 	}
 	if want {
 		utils.NormalEvent(r.Recorder, nm, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)
 	} else {
 		utils.NormalEvent(r.Recorder, nm, utils.EventReasonRemovedMaintenance, utils.EventMessageRemovedMaintenance)
-	}
-	return nil
-}
-
-func (r *NodeMaintenanceReconciler) syncCordon(ctx context.Context, node *corev1.Node, want bool) error {
-	if node.Spec.Unschedulable == want {
-		return nil
-	}
-	patch := client.MergeFromWithOptions(node.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	node.Spec.Unschedulable = want
-	if err := r.Patch(ctx, node, patch); err != nil {
-		return err
-	}
-	if !want {
-		utils.NormalEvent(r.Recorder, node, utils.EventReasonUncordonNode, utils.EventMessageUncordonNode)
 	}
 	return nil
 }
