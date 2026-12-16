@@ -59,9 +59,27 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
+ENVTEST_PATTERN := ^(TestControllers|TestAPIs)$$
+
+.PHONY: test-unit
+test-unit: ## Run unit tests without envtest.
+	go test ./... -skip '$(ENVTEST_PATTERN)' -count=1
+
+.PHONY: test-integration
+test-integration: manifests generate setup-envtest ## Run both envtest integration suites.
+	assets="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" && test -n "$$assets" && \
+	USE_EXISTING_CLUSTER=false KUBEBUILDER_ASSETS="$$assets" \
+	go test ./internal/controller ./internal/webhook/v1beta1 -run '$(ENVTEST_PATTERN)' -count=1
+
+.PHONY: test-race
+test-race: ## Run unit tests with the Go race detector.
+	go test -race ./... -skip '$(ENVTEST_PATTERN)' -count=1
+
 .PHONY: test
-test: manifests generate fmt vet setup-envtest ## Run tests.
-	USE_EXISTING_CLUSTER=false KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test ./... -coverprofile cover.out
+test: manifests generate fmt vet setup-envtest ## Run unit and integration tests with coverage.
+	assets="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" && test -n "$$assets" && \
+	USE_EXISTING_CLUSTER=false KUBEBUILDER_ASSETS="$$assets" \
+	go test ./... -count=1 -coverprofile cover.out
 
 .PHONY: test-e2e
 test-e2e: manifests generate kustomize ## Run the node maintenance smoke test in an isolated kind cluster.

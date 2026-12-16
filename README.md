@@ -159,11 +159,27 @@ kubectl get node maintenance-worker
 
 ```bash
 make generate manifests  # 修改 API 类型或 markers 后执行
-make test                # 单元测试与 envtest
+make test-unit           # 单元测试
+make test-integration    # envtest 集成测试，自动准备所需二进制
+make test-race           # 单元测试与 Go Race Detector
+make test                # 单元测试与 envtest，生成 cover.out
 make test-e2e            # 独立 kind 集群端到端测试
 ```
 
-E2E 测试覆盖慢终止、PDB 阻塞与恢复、多节点进度、维护取消、Pod 驱逐豁免与准入校验，以及多副本选举、Leader 故障切换、滚动更新和 Manager 自身节点维护，需要 Docker、kind、kubectl 和 curl。
+| 测试类型 | 测试内容 | 运行依赖 |
+| --- | --- | --- |
+| 单元测试 | 业务逻辑、异常处理、并发与超时 | Go |
+| envtest | Kubernetes API、Reconcile、Watch、Cache、Webhook | Go、envtest |
+| E2E | 真实驱逐、PDB、调度、并发维护、Leader 选举与故障切换、滚动重启和 Manager 自身节点维护 | Docker、kind、kubectl、curl |
+
+查看综合测试覆盖率：
+
+```bash
+go tool cover -func=cover.out
+go tool cover -html=cover.out
+```
+
+E2E 各场景共享同一个独立 kind 集群。集群包含 1 个 Control Plane、5 个 Worker，并部署 3 个 KNM Manager 副本。测试通过或失败后都会自动清理集群和临时 kubeconfig。
 
 ## 配置与使用限制
 

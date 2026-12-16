@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	coordv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -110,11 +112,6 @@ var _ = Describe("Node Maintenance", func() {
 			DeferCleanup(cleanupPod, ctx, podTwo)
 			DeferCleanup(clearEvents)
 		})
-		JustBeforeEach(func() {
-			// Sleep for a second to ensure dummy reconciliation has begun running before the unit tests
-			time.Sleep(1 * time.Second)
-		})
-
 		When("nm CR is valid", func() {
 			BeforeEach(func() {
 				nm = getTestNM(taintedNodeName)
@@ -129,11 +126,13 @@ var _ = Describe("Node Maintenance", func() {
 			It("should cordon the node, repair drift and evict newly bound pods on events", func() {
 				By("Checking that the node is ready for maintenance")
 				maintenance := &v1beta1.NodeMaintenance{}
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
-
-				expectReady(Default, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
-				Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
-				Expect(maintenance.Status.PendingEvictions).To(BeEmpty())
+				nmKey := client.ObjectKeyFromObject(nm)
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, nmKey, maintenance)).To(Succeed())
+					expectReady(g, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
+					g.Expect(maintenance.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
+					g.Expect(maintenance.Status.PendingEvictions).To(BeEmpty())
+				}, watchTimeout, defaultInterval).Should(Succeed())
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonMaintenanceReady, messageMaintenanceActive)
 
 				By("Check whether node was cordoned")
@@ -149,7 +148,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(node.Labels).NotTo(HaveKey(remediationLabel))
 
 				By("Ignoring status-only updates")
-				nodeKey, nmKey := client.ObjectKeyFromObject(node), client.ObjectKeyFromObject(nm)
+				nodeKey := client.ObjectKeyFromObject(node)
 				currentLease, err := readTestLease(ctx, node)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(currentLease.Namespace).To(Equal("node-coordination"))
@@ -215,10 +214,16 @@ var _ = Describe("Node Maintenance", func() {
 
 			It("does not evict a newly bound pod while a different holder owns the Lease", func() {
 				current := &v1beta1.NodeMaintenance{}
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), current)).To(Succeed())
-				expectReady(Default, current, metav1.ConditionTrue, reasonMaintenanceActive)
-				held, err := readTestLease(ctx, nodeOne)
-				Expect(err).NotTo(HaveOccurred())
+				nmKey := client.ObjectKeyFromObject(nm)
+				var held *coordv1.Lease
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, nmKey, current)).To(Succeed())
+					expectReady(g, current, metav1.ConditionTrue, reasonMaintenanceActive)
+					var err error
+					held, err = readTestLease(ctx, nodeOne)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(held.Spec.HolderIdentity).To(HaveValue(Equal(LeaseHolderIdentity)))
+				}, watchTimeout, defaultInterval).Should(Succeed())
 				held.Spec.HolderIdentity = ptr.To("another-holder")
 				held.Spec.RenewTime = ptr.To(metav1.NowMicro())
 				Expect(k8sClient.Update(ctx, held)).To(Succeed())
@@ -235,7 +240,7 @@ var _ = Describe("Node Maintenance", func() {
 				}, time.Second, 100*time.Millisecond).Should(Succeed())
 
 				Eventually(func(g Gomega) {
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), current)).To(Succeed())
+					g.Expect(k8sClient.Get(ctx, nmKey, current)).To(Succeed())
 					expectReady(g, current, metav1.ConditionUnknown, reasonReconcileError)
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 
@@ -322,15 +327,19 @@ var _ = Describe("Node Maintenance", func() {
 			})
 			It("reports the missing node as a blocked maintenance", func() {
 				maintenance := &v1beta1.NodeMaintenance{}
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
+				nmKey := client.ObjectKeyFromObject(nm)
+				message := fmt.Sprintf("nodes %q not found", invalidNodeName)
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, nmKey, maintenance)).To(Succeed())
+					ready := expectReady(g, maintenance, metav1.ConditionFalse, reasonNodeNotFound)
+					g.Expect(ready.Message).To(Equal(message))
+					g.Expect(maintenance.Status.PendingEvictions).To(BeEmpty())
+					g.Expect(maintenance.Status.OriginalScheduling).To(BeEmpty())
+					g.Expect(maintenance.Finalizers).NotTo(ContainElement(v1beta1.NodeMaintenanceFinalizer))
+				}, watchTimeout, defaultInterval).Should(Succeed())
 
-				Expect(maintenance.Status.PendingEvictions).To(BeEmpty())
-				Expect(maintenance.Status.OriginalScheduling).To(BeEmpty())
-				ready := expectReady(Default, maintenance, metav1.ConditionFalse, reasonNodeNotFound)
-				Expect(ready.Message).To(Equal(fmt.Sprintf("nodes %q not found", invalidNodeName)))
-				Expect(maintenance.Finalizers).NotTo(ContainElement(v1beta1.NodeMaintenanceFinalizer))
 				verifyNoEvent(corev1.EventTypeNormal, utils.EventReasonBeginMaintenance, utils.EventMessageBeginMaintenance)
-				verifyEvent(corev1.EventTypeWarning, utils.EventReasonMaintenanceBlocked, ready.Message)
+				verifyEvent(corev1.EventTypeWarning, utils.EventReasonMaintenanceBlocked, message)
 				verifyNoEvent(corev1.EventTypeNormal, utils.EventReasonMaintenanceReady, messageMaintenanceActive)
 
 				By("Resuming maintenance when the missing node is created")
@@ -338,7 +347,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(k8sClient.Create(ctx, node)).To(Succeed())
 				DeferCleanup(k8sClient.Delete, ctx, node)
 				Eventually(func(g Gomega) {
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), maintenance)).To(Succeed())
+					g.Expect(k8sClient.Get(ctx, nmKey, maintenance)).To(Succeed())
 					expectReady(g, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
 				}, watchTimeout, defaultInterval).Should(Succeed())
 			})
@@ -606,8 +615,9 @@ func getTestNM(nodeName string) *v1beta1.NodeMaintenance {
 
 func verifyEvent(eventType, eventReason, eventMessage string) {
 	By(fmt.Sprintf("Verifying that event %s was created", eventReason))
-	isEventMatch := isEventOccurred(eventType, eventReason, eventMessage)
-	ExpectWithOffset(1, isEventMatch).To(BeTrue())
+	EventuallyWithOffset(1, func() bool {
+		return isEventOccurred(eventType, eventReason, eventMessage)
+	}, watchTimeout, defaultInterval).Should(BeTrue(), "expected event: %s %s %s", eventType, eventReason, eventMessage)
 }
 
 func verifyNoEvent(eventType, eventReason, eventMessage string) {
@@ -616,38 +626,31 @@ func verifyNoEvent(eventType, eventReason, eventMessage string) {
 	ExpectWithOffset(1, isEventMatch).To(BeFalse())
 }
 
-// isEventOccurred checks whether an event has occoured
+// Keep unmatched events out of the recorder channel so new writes can't block their reinsertion.
+var unmatchedEvents []string
+
 func isEventOccurred(eventType, eventReason, eventMessage string) bool {
 	expected := fmt.Sprintf("%s %s %s", eventType, eventReason, eventMessage)
-	isEventMatch := false
+	if i := slices.Index(unmatchedEvents, expected); i >= 0 {
+		unmatchedEvents = slices.Delete(unmatchedEvents, i, i+1)
+		return true
+	}
 
-	unMatchedEvents := make(chan string, len(fakeRecorder.Events))
-	isDone := false
 	for {
 		select {
 		case event := <-fakeRecorder.Events:
-			if isEventMatch = event == expected; isEventMatch {
-				isDone = true
-			} else {
-				unMatchedEvents <- event
+			if event == expected {
+				return true
 			}
+			unmatchedEvents = append(unmatchedEvents, event)
 		default:
-			isDone = true
-		}
-		if isDone {
-			break
+			return false
 		}
 	}
-
-	close(unMatchedEvents)
-	for unMatchedEvent := range unMatchedEvents {
-		fakeRecorder.Events <- unMatchedEvent
-	}
-	return isEventMatch
 }
 
-// clearEvents loop over the events channel until it is empty from events
 func clearEvents() {
+	unmatchedEvents = nil
 	for len(fakeRecorder.Events) > 0 {
 		<-fakeRecorder.Events
 	}
