@@ -96,8 +96,7 @@ func nodeMaintenanceRelevantChanged(oldNode, newNode *corev1.Node) bool {
 	return oldNode.UID != newNode.UID ||
 		oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
 		!oldNode.DeletionTimestamp.Equal(newNode.DeletionTimestamp) ||
-		hasMaintenanceTaint(oldNode, drainTaint) != hasMaintenanceTaint(newNode, drainTaint) ||
-		hasMaintenanceTaint(oldNode, nodeUnschedulableTaint) != hasMaintenanceTaint(newNode, nodeUnschedulableTaint)
+		hasMaintenanceTaint(oldNode, drainTaint) != hasMaintenanceTaint(newNode, drainTaint)
 }
 
 func hasMaintenanceTaint(node *corev1.Node, target corev1.Taint) bool {

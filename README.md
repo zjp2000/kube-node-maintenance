@@ -120,19 +120,26 @@ kubectl get pods -A --field-selector spec.nodeName=maintenance-worker
 
 `nm` 是 `NodeMaintenance` 的简称。`kubectl get nm` 展示 Ready 和 Reason：
 
-| Ready | 含义 |
-| --- | --- |
-| True | 最近一次协调确认维护调度约束已设置，且没有待驱逐或正在终止的目标 Pod |
-| False | 已知尚未达到维护目标 |
-| Unknown | 当前无法可靠确认维护状态 |
+| Ready | Reason | 含义 |
+| --- | --- | --- |
+| True | MaintenanceActive | 最近一次协调确认维护调度约束已设置，且可驱逐目标均已消失 |
+| False | Draining | 仍有待驱逐或正在终止的目标 Pod |
+| False | EvictionBlocked | 本轮 Eviction 收到 HTTP 429，可能是 PDB 拒绝或 API 限流 |
+| False | NodeNotFound | 目标节点不存在 |
+| Unknown | ReconcileError | 协调操作失败，或 Lease 由其他组件持有 |
+| Unknown | LeaseLost | 本轮 Lease 续期失败 |
 
 Status 中的 Pod 引用包括 namespace、name 和 UID：
 
 - `pendingEvictions`：最近可信清单中尚未进入删除流程的驱逐目标。
 - `terminatingPods`：最近可信清单中已开始删除、但仍存在的驱逐目标；不重复请求驱逐。
-- `blockedEvictions`：本轮 Eviction 被 API 拒绝、且仍在待驱逐清单中的 Pod，例如受 PDB 或 API 限流影响的对象。未列出某个 Pod 不代表它已解除阻塞，也可能是本轮没有尝试。
+- `blockedEvictions`：本轮实际请求 Eviction 且收到 HTTP 429 的 Pod；未列出的 Pod 也可能是本轮未尝试。
 
-KNM 使用无状态、有限并发的异步驱逐机制。每次 Reconcile 根据 API Server 中的实际 Pod 状态，对尚未进入终止状态的目标 Pod 发送 Eviction 请求。请求返回后不等待 Pod 彻底删除，而是通过 Pod Watch 和周期性 Reconcile 观察删除结果，持续推进节点维护流程。驱逐过程受到并发数量、单个请求超时和单轮时间预算的限制，不维护跨 Reconcile 的驱逐调度状态。
+Pod 观测失败时保留三份最近可信的清单，它们可能是历史信息。Ready 和清单是最近提交的观测，不是实时状态。
+
+Manager 启动时创建共享 ClientSet 和无状态 DrainManager。正常协调直接读取 CR 和 Node，持久化 Finalizer、获取 Lease 并保存原始调度状态后，才用同一次 Patch 设置 Cordon 和自定义 drain 污点。Kubernetes 内置的 unschedulable 污点由 Kubernetes 自身管理。
+
+每轮只查询一次 Pod 清单；确有待驱逐 Pod 时，再直读 CR 确认仍有效并提交有限并发的 Eviction。请求被接受不代表 Pod 已删除，由 Pod Watch 或定时复查触发下一轮确认。除首次独立保存原始调度快照外，每轮最多写一次观测 Status；无变化则不写入。
 
 Ready=True 不是维护生命周期的终点，也不代表节点上没有任何 Pod。执行检修或重启前仍需核验节点及工作负载状态。
 
@@ -143,7 +150,7 @@ kubectl delete nm maintenance-worker --timeout=5m
 kubectl get node maintenance-worker
 ```
 
-如果请求已记录原始调度状态，控制器会在 Lease 保护下清除本次维护设置并恢复节点；原本已 cordon 的节点不会被自动 uncordon。如果请求还没有记录该状态（例如仍在等其他控制器释放 Lease），删除不会申请 Lease，也不会修改节点。控制器只释放 KNM 自己持有的 Lease，然后移除 Finalizer。删除 CR 不会撤销 API Server 已接受的 Eviction。
+如果请求已记录原始调度状态，控制器会在 Lease 保护下清除本次维护设置并恢复节点；原本已 cordon 的节点不会被自动 uncordon。如果请求还没有记录该状态（例如仍在等其他控制器释放 Lease），删除不会申请 Lease，也不会修改节点。节点不存在时也会检查遗留 Lease。LeaseManager 通过 `Acquire(ctx, node)` 获取或续期 Lease，通过 `Release(ctx, nodeName)` 只释放 KNM 自己持有的 Lease。成功后再移除 Finalizer；Finalizer Patch 冲突交给下一轮处理。删除清理不查询或驱逐 Pod、不更新观测 Status，也不会撤销 API Server 已接受的 Eviction。
 
 若删除未完成，请检查 CR、节点、Lease 和控制器日志，不要直接移除 Finalizer 绕过清理。
 
@@ -161,9 +168,9 @@ E2E 测试覆盖慢终止、PDB 阻塞与恢复、多节点进度、维护取消
 
 每个活跃的 `NodeMaintenance` controller 固定使用 4 个 worker，不同维护请求可以并行协调，同一个请求仍串行。worker 数不限制同时处于维护状态的节点数，请按工作负载可用性安排维护。
 
-每轮驱逐最多并发 5 个 Eviction 请求，单请求超时为 5 秒，单轮预算为 15 秒。并发上限不是整个 Operator 的全局上限，也不限制同时处于 Terminating 状态的 Pod 数量。预算不足时不保证 Pod 公平获得驱逐机会。
+每轮驱逐最多并发 5 个 Eviction 请求，单请求超时为 5 秒，15 秒单轮预算覆盖 Pod 查询与过滤、驱逐前 CR 检查和 Eviction。并发上限不是整个 Operator 的全局上限，也不限制同时处于 Terminating 状态的 Pod 数量。预算不足时不保证 Pod 公平获得驱逐机会。
 
-仍有 Pending Pod、Pod List 失败或派发前置检查失败时，5 秒后重新入队；只剩 Terminating Pod 时为 10 秒；已排空时为 60 秒。Pod Watch 可以提前触发协调和重试，这些间隔不是最小重试间隔。
+仍有 Pending 或 Terminating Pod、观察到阻塞、耗尽单轮预算，或竞争 Lease 时，5 秒后重新入队；已排空时 60 秒后复查。普通 API 错误交给 WorkQueue 限速重试；节点不存在时等待 Node Watch。Pod Watch 可以提前触发协调，这些间隔不是最小重试间隔。
 
 - 节点维护 Lease 默认位于 `node-coordination` 命名空间，可通过 `LEASE_NAMESPACE` 修改。协作组件必须使用一致的协调协议和命名空间。
 - Cordon 与 `NoSchedule` 污点不是强制隔离机制；直接绑定或容忍污点的 Pod 仍可能进入节点，后续由控制器通过 Eviction API 处理，PDB 可能阻止驱逐。

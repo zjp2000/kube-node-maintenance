@@ -26,6 +26,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
@@ -92,15 +93,18 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
 
-	leaseManager, err := lease.NewManager(k8sClient, LeaseHolderIdentity)
+	clientset, err := kubernetes.NewForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	drainManager, err := NewDrainManager(clientset, DefaultDrainConfig())
+	Expect(err).NotTo(HaveOccurred())
+	leaseManager, err := lease.NewManager(k8sClient, LeaseHolderIdentity, LeaseDuration)
 	Expect(err).NotTo(HaveOccurred())
 	fakeRecorder = record.NewFakeRecorder(20)
 	// Create a ReconcileNodeMaintenance object with the scheme and fake client
 	r = &NodeMaintenanceReconciler{
 		Client:       k8sManager.GetClient(),
 		APIReader:    k8sManager.GetAPIReader(),
-		Scheme:       scheme.Scheme,
-		MgrConfig:    cfg,
+		DrainManager: drainManager,
 		LeaseManager: leaseManager,
 		Recorder:     fakeRecorder,
 	}

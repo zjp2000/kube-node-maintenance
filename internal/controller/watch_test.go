@@ -195,7 +195,7 @@ func TestNodeWatchPredicate(t *testing.T) {
 	g := NewWithT(t)
 	p := nodeWatchPredicate()
 	node := getNode("node")
-	node.Spec.Taints = []corev1.Taint{drainTaint, nodeUnschedulableTaint}
+	node.Spec.Taints = []corev1.Taint{drainTaint, builtinUnschedulableTaint}
 	node.Spec.Unschedulable = true
 	g.Expect(p.Create(event.CreateEvent{Object: node})).To(BeTrue())
 	g.Expect(p.Delete(event.DeleteEvent{Object: node})).To(BeTrue())
@@ -211,7 +211,7 @@ func TestNodeWatchPredicate(t *testing.T) {
 		{"terminating", func(n *corev1.Node) { n.DeletionTimestamp = ptr.To(metav1.Now()) }, true},
 		{"uncordon", func(n *corev1.Node) { n.Spec.Unschedulable = false }, true},
 		{"remove drain taint", func(n *corev1.Node) { n.Spec.Taints = n.Spec.Taints[1:] }, true},
-		{"remove unschedulable taint", func(n *corev1.Node) { n.Spec.Taints = n.Spec.Taints[:1] }, true},
+		{"remove unschedulable taint", func(n *corev1.Node) { n.Spec.Taints = n.Spec.Taints[:1] }, false},
 		{"change drain taint effect", func(n *corev1.Node) { n.Spec.Taints[0].Effect = corev1.TaintEffectPreferNoSchedule }, true},
 		{"change drain taint value", func(n *corev1.Node) { n.Spec.Taints[0].Value = "other" }, false},
 		{"unrelated taint", func(n *corev1.Node) { n.Spec.Taints = append(n.Spec.Taints, getNode("other").Spec.Taints...) }, false},

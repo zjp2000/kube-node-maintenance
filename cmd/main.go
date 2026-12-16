@@ -27,6 +27,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -184,13 +185,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "Failed to create drain clientset")
+		os.Exit(1)
+	}
+	drainManager, err := controller.NewDrainManager(clientset, controller.DefaultDrainConfig())
+	if err != nil {
+		setupLog.Error(err, "Failed to initialize drain manager")
+		os.Exit(1)
+	}
+
 	// The lease namespace is checked before the manager cache starts.
 	leaseClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
 	if err != nil {
 		setupLog.Error(err, "Failed to create lease client")
 		os.Exit(1)
 	}
-	leaseManager, err := lease.NewManager(leaseClient, controller.LeaseHolderIdentity)
+	leaseManager, err := lease.NewManager(leaseClient, controller.LeaseHolderIdentity, controller.LeaseDuration)
 	if err != nil {
 		setupLog.Error(err, "Failed to initialize node maintenance leases")
 		os.Exit(1)
@@ -199,8 +211,7 @@ func main() {
 	if err := (&controller.NodeMaintenanceReconciler{
 		Client:       mgr.GetClient(),
 		APIReader:    mgr.GetAPIReader(),
-		Scheme:       mgr.GetScheme(),
-		MgrConfig:    mgr.GetConfig(),
+		DrainManager: drainManager,
 		LeaseManager: leaseManager,
 		Recorder:     mgr.GetEventRecorderFor("NodeMaintenance"),
 	}).SetupWithManager(mgr); err != nil {

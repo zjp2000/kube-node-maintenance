@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,46 +10,58 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	coordv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 )
 
 type fakeLeaseManager struct {
-	request func(context.Context, client.Object, time.Duration) error
-	get     func(context.Context, client.Object) (*coordv1.Lease, error)
+	acquire func(context.Context, *corev1.Node) error
+	release func(context.Context, string) error
 }
 
-func (m fakeLeaseManager) RequestLease(ctx context.Context, obj client.Object, duration time.Duration) error {
-	return m.request(ctx, obj, duration)
+func (m fakeLeaseManager) Acquire(ctx context.Context, node *corev1.Node) error {
+	return m.acquire(ctx, node)
 }
 
-func (m fakeLeaseManager) GetLease(ctx context.Context, obj client.Object) (*coordv1.Lease, error) {
-	return m.get(ctx, obj)
+func (m fakeLeaseManager) Release(ctx context.Context, nodeName string) error {
+	return m.release(ctx, nodeName)
+}
+
+func readTestLease(ctx context.Context, node *corev1.Node) (*coordv1.Lease, error) {
+	current := &coordv1.Lease{}
+	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "node-coordination", Name: "node-" + node.Name}, current)
+	return current, err
 }
 
 var _ = It("does not delete a Lease taken over after the ownership check", func() {
 	node := getNode("lease-takeover-node")
 	Expect(k8sClient.Create(ctx, node)).To(Succeed())
 	DeferCleanup(k8sClient.Delete, ctx, node)
-	Expect(r.LeaseManager.RequestLease(ctx, node, LeaseDuration)).To(Succeed())
-	held, err := r.LeaseManager.GetLease(ctx, node)
+	Expect(r.LeaseManager.Acquire(ctx, node)).To(Succeed())
+	held, err := readTestLease(ctx, node)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(k8sClient.Delete, ctx, held)
 
-	reconciler := NodeMaintenanceReconciler{Client: r.Client}
-	reconciler.LeaseManager = fakeLeaseManager{get: func(ctx context.Context, obj client.Object) (*coordv1.Lease, error) {
-		before, err := r.LeaseManager.GetLease(ctx, obj)
-		Expect(err).NotTo(HaveOccurred())
-		taken := before.DeepCopy()
-		taken.Spec.HolderIdentity = ptr.To("another-holder")
-		Expect(k8sClient.Update(ctx, taken)).To(Succeed())
-		return before, nil
-	}}
-	Expect(reconciler.releaseLease(ctx, node)).To(Satisfy(apiErrors.IsConflict))
-	Expect(r.releaseLease(ctx, node)).To(Succeed())
-	current, err := r.LeaseManager.GetLease(ctx, node)
+	watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+	Expect(err).NotTo(HaveOccurred())
+	cl := interceptor.NewClient(watchClient, interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			taken := obj.(*coordv1.Lease).DeepCopy()
+			taken.Spec.HolderIdentity = ptr.To("another-holder")
+			Expect(cl.Update(ctx, taken)).To(Succeed())
+			return cl.Delete(ctx, obj, opts...)
+		},
+	})
+	manager, err := lease.NewManager(cl, LeaseHolderIdentity, LeaseDuration)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(manager.Release(ctx, node.Name)).To(Satisfy(apiErrors.IsConflict))
+	Expect(r.LeaseManager.Release(ctx, node.Name)).To(Succeed())
+	current, err := readTestLease(ctx, node)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(current.Spec.HolderIdentity).To(Equal(ptr.To("another-holder")))
 })
@@ -73,11 +84,11 @@ func TestLeaseRenewal(t *testing.T) {
 				node := getNode("node")
 				started := make(chan struct{})
 				calls := 0
-				r := &NodeMaintenanceReconciler{LeaseManager: fakeLeaseManager{request: func(ctx context.Context, obj client.Object, duration time.Duration) error {
+				r := &NodeMaintenanceReconciler{LeaseManager: fakeLeaseManager{acquire: func(ctx context.Context, obj *corev1.Node) error {
 					calls++
 					deadline, ok := ctx.Deadline()
-					if !ok || deadline.Sub(time.Now()) != LeaseRenewTimeout || duration != LeaseDuration || obj.GetName() != "node" {
-						t.Error("renewal did not use an isolated Node, the renewal timeout and Lease duration")
+					if !ok || deadline.Sub(time.Now()) != LeaseRenewTimeout || obj.GetName() != "node" {
+						t.Error("renewal did not use an isolated Node, the renewal timeout")
 					}
 					obj.SetName("mutated by fake")
 					started <- struct{}{}
@@ -95,8 +106,7 @@ func TestLeaseRenewal(t *testing.T) {
 					wantCalls++ // Stop while the third renewal is still in flight.
 				}
 				begin := time.Now()
-				wantResult := ctrl.Result{RequeueAfter: maintenanceCheckInterval}
-				result, err := r.runWithLeaseRenewal(ctx, node, func(workCtx context.Context) (ctrl.Result, error) {
+				err := r.runWithLeaseRenewal(ctx, node, func(workCtx context.Context) error {
 					node.Name = "changed by work"
 					for i := 1; i <= wantCalls; i++ {
 						<-started
@@ -112,12 +122,12 @@ func TestLeaseRenewal(t *testing.T) {
 					}
 					if tc.want != nil {
 						<-workCtx.Done()
-						return ctrl.Result{}, workCtx.Err()
+						return workCtx.Err()
 					}
-					return wantResult, nil
+					return nil
 				})
-				if !errors.Is(err, tc.want) || (tc.want == context.Canceled && err != context.Canceled) || (tc.want == nil && result != wantResult) {
-					t.Fatalf("runWithLeaseRenewal = %v, %v; want error %v", result, err, tc.want)
+				if !errors.Is(err, tc.want) || (tc.want == context.Canceled && err != context.Canceled) {
+					t.Fatalf("runWithLeaseRenewal = %v; want error %v", err, tc.want)
 				}
 				if tc.want == context.DeadlineExceeded && time.Since(begin) != 2*LeaseRenewInterval+LeaseRenewTimeout {
 					t.Fatal("renewal timeout did not cancel work at the request deadline")
@@ -133,11 +143,8 @@ func TestLeaseRenewal(t *testing.T) {
 func TestAcquireLeaseTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		node := getNode("node")
-		r := &NodeMaintenanceReconciler{LeaseManager: fakeLeaseManager{request: func(ctx context.Context, obj client.Object, duration time.Duration) error {
+		r := &NodeMaintenanceReconciler{LeaseManager: fakeLeaseManager{acquire: func(ctx context.Context, obj *corev1.Node) error {
 			obj.SetName("mutated by fake")
-			if duration != LeaseDuration {
-				return fmt.Errorf("unexpected Lease duration %v", duration)
-			}
 			<-ctx.Done()
 			return ctx.Err()
 		}}}

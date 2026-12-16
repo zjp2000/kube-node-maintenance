@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
+	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 )
 
 func TestReconcileDeletionWithoutSnapshot(t *testing.T) {
@@ -66,23 +67,23 @@ func TestReconcileDeletionWithoutSnapshot(t *testing.T) {
 				}
 				fault := tc.fault
 				gets := 0
-				var r *NodeMaintenanceReconciler
-				lm := fakeLeaseManager{
-					request: rejectLeaseRequest(t),
-					get: func(ctx context.Context, node client.Object) (*coordv1.Lease, error) {
+				var lm lease.Manager
+				r := newLeaseTestReconciler(t, fakeLeaseManager{
+					acquire: rejectLeaseAcquire(t),
+					release: func(ctx context.Context, nodeName string) error {
 						gets++
-						g.Expect(node.GetName()).To(Equal(nm.Spec.NodeName))
-						g.Expect(node.GetUID()).To(BeEmpty())
+						g.Expect(nodeName).To(Equal(nm.Spec.NodeName))
 						// Allow enough virtual time for any incorrectly started renewal to fire.
 						time.Sleep(2 * LeaseRenewInterval)
-						if fault == "get" {
-							return nil, apiErr
-						}
-						latest := &coordv1.Lease{}
-						return latest, r.Get(ctx, leaseKey, latest)
+						return lm.Release(ctx, nodeName)
 					},
-				}
-				r = newLeaseTestReconciler(t, lm, interceptor.Funcs{
+				}, interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*coordv1.Lease); ok && fault == "get" && gets > 0 {
+							return apiErr
+						}
+						return cl.Get(ctx, key, obj, opts...)
+					},
 					Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 						switch fault {
 						case "delete":
@@ -108,6 +109,7 @@ func TestReconcileDeletionWithoutSnapshot(t *testing.T) {
 						return nil
 					},
 				}, objects...)
+				lm = testLeaseManager(t, r.Client)
 				expectNoDrainAPICalls(t, r)
 				leaseBefore := &coordv1.Lease{}
 				if !tc.missing {
@@ -152,7 +154,7 @@ func TestReconcileDeletionWithoutSnapshot(t *testing.T) {
 }
 
 func TestReconcileDeletionUsesCurrentCR(t *testing.T) {
-	for _, mode := range []string{"persisted snapshot", "different UID", "finalizer removed", "CR missing"} {
+	for _, mode := range []string{"persisted snapshot", "replacement CR", "finalizer removed", "CR missing"} {
 		t.Run(mode, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
@@ -161,7 +163,7 @@ func TestReconcileDeletionUsesCurrentCR(t *testing.T) {
 			cached := nm.DeepCopy()
 			cached.Status.OriginalScheduling = ""
 			switch mode {
-			case "different UID":
+			case "replacement CR":
 				nm = getTestNM(node.Name)
 				nm.UID = "new-uid"
 				nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
@@ -178,21 +180,22 @@ func TestReconcileDeletionUsesCurrentCR(t *testing.T) {
 			var acquisitions, releases int
 			var r *NodeMaintenanceReconciler
 			lm := fakeLeaseManager{
-				request: func(context.Context, client.Object, time.Duration) error {
+				acquire: func(context.Context, *corev1.Node) error {
 					acquisitions++
 					return nil
 				},
-				get: func(ctx context.Context, _ client.Object) (*coordv1.Lease, error) {
+				release: func(ctx context.Context, nodeName string) error {
 					releases++
 					g.Expect(acquisitions).To(Equal(1))
-					latest := &coordv1.Lease{}
-					return latest, r.APIReader.Get(ctx, leaseKey, latest)
+					return testLeaseManager(t, r.Client).Release(ctx, nodeName)
 				},
 			}
 			r = newLeaseTestReconciler(t, lm, interceptor.Funcs{
-				SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
-					t.Fatal("cleanup with unchanged latest Status must not write Status")
-					return nil
+				SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if mode != "replacement CR" {
+						t.Fatal("cleanup must not write Status")
+					}
+					return cl.SubResource(sub).Update(ctx, obj, opts...)
 				},
 			}, objects...)
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -204,12 +207,19 @@ func TestReconcileDeletionUsesCurrentCR(t *testing.T) {
 					return cl.Get(ctx, key, obj, opts...)
 				},
 			})
-			if mode != "persisted snapshot" {
+			if mode == "finalizer removed" || mode == "CR missing" {
 				expectNoDrainAPICalls(t, r)
 			}
 			_, err := r.Reconcile(ctx, req)
 			g.Expect(err).NotTo(HaveOccurred())
-			if mode == "persisted snapshot" {
+			if mode == "replacement CR" {
+				g.Expect(acquisitions).To(Equal(1), "the direct read reconciles the replacement as a new request")
+				g.Expect(releases).To(BeZero(), "do not run deletion from the stale cache")
+				g.Expect(r.APIReader.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+				g.Expect(nm.UID).To(BeEquivalentTo("new-uid"))
+				g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingCordoned))
+				g.Expect(r.APIReader.Get(ctx, leaseKey, owned)).To(Succeed())
+			} else if mode == "persisted snapshot" {
 				g.Expect(acquisitions).To(Equal(1))
 				g.Expect(releases).To(Equal(1))
 				g.Expect(r.APIReader.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
@@ -234,18 +244,20 @@ func TestReconcileDeletionUsesCurrentCR(t *testing.T) {
 
 func expectNoDrainAPICalls(t *testing.T, r *NodeMaintenanceReconciler) {
 	t.Helper()
-	r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
+	r.DrainManager = newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
 		err := fmt.Errorf("unexpected Node/Pod API call: %s %s", req.Method, req.URL.Path)
 		t.Error(err)
 		return nil, err
-	})
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	}, DefaultDrainConfig())
+	r.APIReader = interceptor.NewClient(r.APIReader.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*corev1.Node); ok {
 				t.Error("unexpected Node GET")
 			}
 			return cl.Get(ctx, key, obj, opts...)
 		},
+	})
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			if _, ok := obj.(*corev1.Node); ok {
 				err := errors.New("unexpected Node patch")
@@ -257,9 +269,9 @@ func expectNoDrainAPICalls(t *testing.T, r *NodeMaintenanceReconciler) {
 	})
 }
 
-func rejectLeaseRequest(t *testing.T) func(context.Context, client.Object, time.Duration) error {
+func rejectLeaseAcquire(t *testing.T) func(context.Context, *corev1.Node) error {
 	t.Helper()
-	return func(context.Context, client.Object, time.Duration) error {
+	return func(context.Context, *corev1.Node) error {
 		err := errors.New("unexpected Lease acquisition or renewal")
 		t.Error(err)
 		return err

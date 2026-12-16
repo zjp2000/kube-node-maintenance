@@ -22,7 +22,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
@@ -45,30 +44,32 @@ func TestReconcileLeaseAcquisitionFailure(t *testing.T) {
 		err       error
 		requeue   time.Duration
 	}{
-		{"occupied", false, false, lease.AlreadyHeldError{}, LeaseAcquireRetryInterval},
+		{"occupied", false, false, lease.AlreadyHeldError{}, PendingRequeueInterval},
 		{"API error", false, false, apiErr, 0},
 		{"Lease update conflict", false, false, apiErrors.NewConflict(leases, "node-node", apiErr), 0},
-		{"Lease create race", false, false, apiErrors.NewAlreadyExists(leases, "node-node"), LeaseAcquireRetryInterval},
-		{"Lease create race during deletion", true, true, apiErrors.NewAlreadyExists(leases, "node-node"), LeaseAcquireRetryInterval},
-		{"occupied with existing finalizer", false, true, lease.AlreadyHeldError{}, LeaseAcquireRetryInterval},
-		{"occupied during deletion", true, true, &lease.AlreadyHeldError{}, LeaseAcquireRetryInterval},
+		{"Lease create race", false, false, apiErrors.NewAlreadyExists(leases, "node-node"), PendingRequeueInterval},
+		{"Lease create race during deletion", true, true, apiErrors.NewAlreadyExists(leases, "node-node"), PendingRequeueInterval},
+		{"occupied with existing finalizer", false, true, lease.AlreadyHeldError{}, PendingRequeueInterval},
+		{"occupied during deletion", true, true, &lease.AlreadyHeldError{}, PendingRequeueInterval},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
 			nm, node := leaseTestObjects(tc.deleting)
+			setReadyCondition(nm, metav1.ConditionTrue, reasonMaintenanceActive, messageMaintenanceActive)
+			nm.Status.PendingEvictions = testPodRefs("last-seen")
 			if tc.finalized {
 				nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
 			}
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 			var calls, finalizerPatches int
 			var r *NodeMaintenanceReconciler
-			lm := fakeLeaseManager{request: func(ctx context.Context, _ client.Object, _ time.Duration) error {
+			lm := fakeLeaseManager{acquire: func(ctx context.Context, _ *corev1.Node) error {
 				calls++
 				persisted := &v1beta1.NodeMaintenance{}
 				g.Expect(r.APIReader.Get(ctx, req.NamespacedName, persisted)).To(Succeed())
 				g.Expect(persisted.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
-				return fmt.Errorf("request: %w", tc.err)
+				return fmt.Errorf("acquire: %w", tc.err)
 			}}
 			r = newLeaseTestReconciler(t, lm, interceptor.Funcs{
 				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -103,12 +104,67 @@ func TestReconcileLeaseAcquisitionFailure(t *testing.T) {
 			g.Expect(getNode()).To(Equal(before))
 			g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 			g.Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
-			if tc.requeue != 0 {
+			if tc.deleting || apiErrors.IsAlreadyExists(tc.err) {
 				g.Expect(nm.Status).To(Equal(*beforeStatus))
+			} else if leaseAlreadyHeld(tc.err) {
+				ready := expectReady(g, nm, metav1.ConditionUnknown, reasonReconcileError)
+				g.Expect(ready.Message).To(Equal("Node maintenance lease is held by another component."))
+				g.Expect(nm.Status.PendingEvictions).To(Equal(beforeStatus.PendingEvictions))
 			} else {
 				ready := expectReady(g, nm, metav1.ConditionUnknown, reasonReconcileError)
 				g.Expect(ready.Message).To(ContainSubstring(tc.err.Error()))
 			}
+		})
+	}
+}
+
+func TestReconcileRejectsNodeReplacementDuringLeaseAcquire(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleting=%t", deleting), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			nm, node := leaseTestObjects(deleting)
+			nodeKey := client.ObjectKeyFromObject(node)
+			r := newLeaseTestReconciler(t, nil, interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Node); ok {
+						t.Fatal("must not modify a replacement Node")
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}, nm, node)
+			r.LeaseManager = fakeLeaseManager{
+				acquire: func(ctx context.Context, old *corev1.Node) error {
+					g.Expect(old.UID).To(Equal(node.UID))
+					g.Expect(r.Delete(ctx, old)).To(Succeed())
+					newNode := getNode(old.Name)
+					newNode.UID = "replacement"
+					return r.Create(ctx, newNode)
+				},
+				release: func(context.Context, string) error {
+					t.Fatal("must not release the Lease when cleanup fails")
+					return nil
+				},
+			}
+			server := newDrainTestServer()
+			r.DrainManager = newTestDrainManager(t, server.roundTrip, DefaultDrainConfig())
+			key := client.ObjectKeyFromObject(nm)
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			g.Expect(result).To(Equal(ctrl.Result{}))
+			g.Expect(err).To(MatchError(ContainSubstring("was replaced while acquiring its lease")))
+			g.Expect(r.Get(ctx, nodeKey, node)).To(Succeed())
+			g.Expect(node.UID).To(BeEquivalentTo("replacement"))
+			g.Expect(node.Spec).To(Equal(getNode(node.Name).Spec))
+			g.Expect(r.Get(ctx, key, nm)).To(Succeed())
+			g.Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
+			if deleting {
+				g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
+				g.Expect(nm.Status.Conditions).To(BeEmpty())
+			} else {
+				g.Expect(nm.Status.OriginalScheduling).To(BeEmpty())
+				expectReady(g, nm, metav1.ConditionUnknown, reasonReconcileError)
+			}
+			g.Expect(server.lists.Load()).To(BeZero())
 		})
 	}
 }
@@ -120,21 +176,22 @@ func TestReconcileSkipsFinalStatusWhenCanceled(t *testing.T) {
 	nm, node := leaseTestObjects(false)
 	owned := leaseTestLease(LeaseHolderIdentity)
 	leaseKey := client.ObjectKeyFromObject(owned)
-	r := newLeaseTestReconciler(t, nil, interceptor.Funcs{}, nm, node)
-	r.LeaseManager = fakeLeaseManager{request: func(ctx context.Context, _ client.Object, _ time.Duration) error {
+	gets := 0
+	r := newLeaseTestReconciler(t, nil, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Node); ok {
+				gets++
+				if gets == 2 {
+					cancel() // Cancel during the protected Node GET.
+					return ctx.Err()
+				}
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	}, nm, node)
+	r.LeaseManager = fakeLeaseManager{acquire: func(ctx context.Context, _ *corev1.Node) error {
 		return r.Create(ctx, owned)
 	}}
-	base := r.MgrConfig.Transport
-	gets := 0
-	r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
-		gets++
-		if gets == 2 {
-			cancel() // Cancel during the protected Node GET.
-			<-req.Context().Done()
-			return nil, req.Context().Err()
-		}
-		return base.RoundTrip(req)
-	})
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 	before := nm.Status.DeepCopy()
@@ -151,12 +208,9 @@ func TestReconcileSkipsFinalStatusWhenCanceled(t *testing.T) {
 	g.Expect(r.Delete(t.Context(), nm)).To(Succeed())
 	restarted := NodeMaintenanceReconciler{Client: r.Client, APIReader: r.APIReader, Recorder: r.Recorder}
 	restarted.LeaseManager = fakeLeaseManager{
-		request: rejectLeaseRequest(t),
-		get: func(ctx context.Context, _ client.Object) (*coordv1.Lease, error) {
-			return owned, r.Get(ctx, leaseKey, owned)
-		},
+		acquire: rejectLeaseAcquire(t),
+		release: testLeaseManager(t, r.Client).Release,
 	}
-	restarted.MgrConfig = rest.CopyConfig(r.MgrConfig)
 	expectNoDrainAPICalls(t, &restarted)
 	_, err = restarted.Reconcile(t.Context(), req)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -179,8 +233,10 @@ func TestReconcileDeletionWithLease(t *testing.T) {
 				started, stopped := make(chan struct{}), make(chan struct{})
 				var requests, releases, patches int
 				var r *NodeMaintenanceReconciler
+				var releaseLease lease.Manager
+				before := nm.Status.DeepCopy()
 				lm := fakeLeaseManager{
-					request: func(ctx context.Context, _ client.Object, _ time.Duration) error {
+					acquire: func(ctx context.Context, _ *corev1.Node) error {
 						requests++
 						if requests != 2 {
 							return nil
@@ -193,7 +249,7 @@ func TestReconcileDeletionWithLease(t *testing.T) {
 						<-ctx.Done()
 						return ctx.Err()
 					},
-					get: func(ctx context.Context, _ client.Object) (*coordv1.Lease, error) {
+					release: func(ctx context.Context, nodeName string) error {
 						select {
 						case <-stopped:
 						default:
@@ -205,8 +261,7 @@ func TestReconcileDeletionWithLease(t *testing.T) {
 						g.Expect(r.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 						g.Expect(node.Spec.Unschedulable).To(BeFalse())
 						g.Expect(node.Spec.Taints).To(Equal(getNode(node.Name).Spec.Taints))
-						current := &coordv1.Lease{}
-						return current, r.Get(ctx, leaseKey, current)
+						return releaseLease.Release(ctx, nodeName)
 					},
 				}
 				r = newLeaseTestReconciler(t, lm, interceptor.Funcs{
@@ -238,7 +293,12 @@ func TestReconcileDeletionWithLease(t *testing.T) {
 						}
 						return cl.Delete(ctx, obj, opts...)
 					},
+					SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+						t.Fatal("deletion must not write Status")
+						return nil
+					},
 				}, nm, node, owned)
+				releaseLease = testLeaseManager(t, r.Client)
 				_, err := r.Reconcile(ctx, req)
 				g.Expect(requests).To(Equal(2), "one acquisition and one renewal")
 				if mode != "success" {
@@ -249,8 +309,7 @@ func TestReconcileDeletionWithLease(t *testing.T) {
 				switch mode {
 				case "renewal failure":
 					g.Expect(errors.Is(err, lost)).To(BeTrue(), "unexpected error: %v", err)
-					ready := expectReady(g, nm, metav1.ConditionUnknown, reasonLeaseLost)
-					g.Expect(ready.Message).To(ContainSubstring(lost.Error()))
+					g.Expect(nm.Status).To(Equal(*before))
 					g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
 					g.Expect(releases).To(BeZero())
 					g.Expect(r.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
@@ -259,22 +318,22 @@ func TestReconcileDeletionWithLease(t *testing.T) {
 					_, err = r.Reconcile(ctx, req)
 					g.Expect(requests).To(Equal(3))
 					g.Expect(releases).To(Equal(1))
-					g.Expect(patches).To(Equal(3), "retry must complete the two cleanup patches")
+					g.Expect(patches).To(Equal(2), "retry must complete one combined cleanup patch")
 				case "retry after node cleanup failure":
 					g.Expect(err).To(MatchError(patchErr))
 					g.Expect(releases).To(BeZero())
 					_, err = r.Reconcile(ctx, req)
 					g.Expect(requests).To(Equal(3))
 					g.Expect(releases).To(Equal(1))
-					g.Expect(patches).To(Equal(3), "retry must complete both cleanup patches")
+					g.Expect(patches).To(Equal(2), "retry must complete the combined cleanup patch")
 				case "retry after release failure":
 					g.Expect(apiErrors.IsConflict(err)).To(BeTrue(), "unexpected error: %v", err)
 					_, err = r.Reconcile(ctx, req)
 					g.Expect(requests).To(Equal(3))
 					g.Expect(releases).To(Equal(2))
-					g.Expect(patches).To(Equal(2), "retry must not rewrite the already-clean node")
+					g.Expect(patches).To(Equal(1), "retry must not rewrite the already-clean node")
 				default:
-					g.Expect(patches).To(Equal(2))
+					g.Expect(patches).To(Equal(1))
 				}
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(apiErrors.IsNotFound(r.Get(ctx, leaseKey, owned))).To(BeTrue())
@@ -310,15 +369,15 @@ func TestReconcileSnapshotGuard(t *testing.T) {
 			}
 			var r *NodeMaintenanceReconciler
 			lm := fakeLeaseManager{
-				request: func(context.Context, client.Object, time.Duration) error {
+				acquire: func(context.Context, *corev1.Node) error {
 					requests++
 					return nil
 				},
-				get: func(ctx context.Context, _ client.Object) (*coordv1.Lease, error) {
+				release: func(ctx context.Context, nodeName string) error {
 					g.Expect(requests).To(Equal(wantRequests))
 					g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 					g.Expect(nm.Finalizers).To(ContainElement(v1beta1.NodeMaintenanceFinalizer))
-					return owned, r.Get(ctx, leaseKey, owned)
+					return testLeaseManager(t, r.Client).Release(ctx, nodeName)
 				},
 			}
 			r = newLeaseTestReconciler(t, lm, interceptor.Funcs{
@@ -333,11 +392,11 @@ func TestReconcileSnapshotGuard(t *testing.T) {
 				expectNoDrainAPICalls(t, r)
 			}
 			before := &corev1.Node{}
-			g.Expect(r.APIReader.Get(ctx, nodeKey, before)).To(Succeed())
+			g.Expect(r.Get(ctx, nodeKey, before)).To(Succeed())
 
 			_, err := r.Reconcile(ctx, req)
 			g.Expect(requests).To(Equal(wantRequests))
-			g.Expect(r.APIReader.Get(ctx, nodeKey, node)).To(Succeed())
+			g.Expect(r.Get(ctx, nodeKey, node)).To(Succeed())
 			g.Expect(node).To(Equal(before))
 			if tc.snapshot == "" {
 				g.Expect(err).NotTo(HaveOccurred())
@@ -355,40 +414,32 @@ func TestReconcileSnapshotGuard(t *testing.T) {
 }
 
 func TestReconcileDeletionWithoutNode(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		holder string
-		getErr error
-	}{
-		{"owned", LeaseHolderIdentity, nil},
-		{"foreign", "other-controller", nil},
-		{"foreign error", "other-controller", lease.AlreadyHeldError{}},
-		{"no Lease", "", apiErrors.NewNotFound(schema.GroupResource{Resource: "leases"}, "node-node")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, holder := range []string{LeaseHolderIdentity, "other-controller", ""} {
+		t.Run("holder="+holder, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
 			nm, node := leaseTestObjects(true)
-			current := leaseTestLease(tc.holder)
-			lm := fakeLeaseManager{get: func(_ context.Context, obj client.Object) (*coordv1.Lease, error) {
-				g.Expect(obj.GetName()).To(Equal(node.Name))
-				g.Expect(obj.GetUID()).To(BeEmpty())
-				return current.DeepCopy(), tc.getErr
-			}}
+			current := leaseTestLease(holder)
 			objects := []client.Object{nm}
-			if tc.holder != "" {
-				current.ResourceVersion = "1"
+			if holder != "" {
 				objects = append(objects, current)
 			}
-			r := newLeaseTestReconciler(t, lm, interceptor.Funcs{}, objects...)
+			r := newLeaseTestReconciler(t, nil, interceptor.Funcs{}, objects...)
+			r.LeaseManager = fakeLeaseManager{
+				acquire: rejectLeaseAcquire(t),
+				release: func(ctx context.Context, nodeName string) error {
+					g.Expect(nodeName).To(Equal(node.Name))
+					return testLeaseManager(t, r.Client).Release(ctx, nodeName)
+				},
+			}
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 			_, err := r.Reconcile(ctx, req)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(apiErrors.IsNotFound(r.Get(ctx, req.NamespacedName, nm))).To(BeTrue())
 			err = r.Get(ctx, client.ObjectKeyFromObject(current), current)
-			if tc.holder == "other-controller" {
+			if holder == "other-controller" {
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(*current.Spec.HolderIdentity).To(Equal(tc.holder))
+				g.Expect(*current.Spec.HolderIdentity).To(Equal(holder))
 			} else {
 				g.Expect(apiErrors.IsNotFound(err)).To(BeTrue())
 			}
@@ -404,7 +455,7 @@ func TestReconcileStopsIfLeaseIsLostDuringSnapshotWrite(t *testing.T) {
 		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
 		lost := errors.New("renewal rejected")
 		requests := 0
-		lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
+		lm := fakeLeaseManager{acquire: func(context.Context, *corev1.Node) error {
 			requests++
 			if requests == 1 {
 				return nil
@@ -414,7 +465,7 @@ func TestReconcileStopsIfLeaseIsLostDuringSnapshotWrite(t *testing.T) {
 		r := newLeaseTestReconciler(t, lm, interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				err := cl.SubResource(sub).Update(ctx, obj, opts...)
-				if readyCondition(&obj.(*v1beta1.NodeMaintenance).Status).Reason == reasonInitializing {
+				if readyCondition(&obj.(*v1beta1.NodeMaintenance).Status) == nil {
 					// The server can commit just before the Lease is lost.
 					select {
 					case <-ctx.Done():
@@ -442,7 +493,7 @@ func TestReconcileStopsIfLeaseIsLostDuringSnapshotWrite(t *testing.T) {
 }
 
 func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
-	for _, block := range []string{"initial pod list", "eviction", "final pod list"} {
+	for _, block := range []string{"initial pod list", "eviction"} {
 		t.Run(block, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := NewWithT(t)
@@ -454,7 +505,7 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 				lost := lease.AlreadyHeldError{}
 				var requests, patches int
 				var blocked, evictions atomic.Int32
-				lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
+				lm := fakeLeaseManager{acquire: func(context.Context, *corev1.Node) error {
 					requests++
 					if requests == 3 {
 						if blocked.Load() == 0 {
@@ -476,28 +527,23 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 						return cl.Patch(ctx, obj, patch, opts...)
 					},
 				}, nm, node)
-				base := r.MgrConfig.Transport
 				firstPass := true
 				server.evict = func(*http.Request, string) error { return nil }
-				r.MgrConfig.Transport = leaseTestTransport(func(req *http.Request) (*http.Response, error) {
+				r.DrainManager = newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
 					path := req.URL.Path
 					eviction := strings.HasSuffix(path, "/eviction")
 					if eviction {
 						evictions.Add(1)
 					}
 					if firstPass && ((block == "eviction" && eviction) ||
-						(path == "/api/v1/pods" && ((block == "initial pod list" && server.lists.Load() == 0) ||
-							(block == "final pod list" && server.lists.Load() == 1)))) {
+						(path == "/api/v1/pods" && block == "initial pod list")) {
 						blocked.Add(1)
 						defer blocked.Add(-1)
 						<-req.Context().Done()
 						return nil, req.Context().Err()
 					}
-					if strings.HasPrefix(path, "/api/v1/nodes/") {
-						return base.RoundTrip(req)
-					}
 					return server.roundTrip(req)
-				})
+				}, DefaultDrainConfig())
 				result, err := r.Reconcile(ctx, req)
 				g.Expect(errors.Is(err, lost)).To(BeTrue(), "unexpected error: %v", err)
 				g.Expect(result).To(Equal(ctrl.Result{}))
@@ -507,11 +553,7 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 					g.Expect(evictions.Load()).To(BeZero())
 					g.Expect(server.lists.Load()).To(BeZero())
 				} else {
-					want := 7 // All requests returned before the final list was canceled.
-					if block == "eviction" {
-						want = DefaultEvictionConcurrency
-					}
-					g.Expect(evictions.Load()).To(Equal(int32(want)), "no more dispatch after lease loss")
+					g.Expect(evictions.Load()).To(Equal(int32(DefaultEvictionConcurrency)), "no more dispatch after lease loss")
 					g.Expect(server.lists.Load()).To(Equal(int32(1)), "no additional list after lease loss")
 				}
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
@@ -524,9 +566,14 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 				evictions.Store(0)
 				result, err = r.Reconcile(ctx, req)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
+				g.Expect(result.RequeueAfter).To(Equal(PendingRequeueInterval))
 				g.Expect(requests).To(Equal(4), "recovery must acquire again")
 				g.Expect(evictions.Load()).To(Equal(int32(7)))
+				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+				expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
+				result, err = r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(Equal(MaintenanceCheckInterval))
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 				expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
 				g.Expect(nm.Status.PendingEvictions).To(BeEmpty())
@@ -554,7 +601,7 @@ func TestReconcileNodeConflictHonorsLease(t *testing.T) {
 				nm, node := leaseTestObjects(false)
 				nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
 				requests, patches := 0, 0
-				lm := fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
+				lm := fakeLeaseManager{acquire: func(context.Context, *corev1.Node) error {
 					requests++
 					if requests == 1 {
 						return nil
@@ -565,7 +612,7 @@ func TestReconcileNodeConflictHonorsLease(t *testing.T) {
 					Patch: func(workCtx context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
 						patches++
 						g.Expect(obj).To(BeAssignableToTypeOf(&corev1.Node{}))
-						g.Expect(obj.(*corev1.Node).Spec.Unschedulable).To(BeFalse(), "must not proceed to cordon")
+						g.Expect(obj.(*corev1.Node).Spec.Unschedulable).To(BeTrue(), "cordon and taint share one patch")
 						if tc.renewErr != nil && patches == 1 {
 							<-workCtx.Done()
 							g.Expect(workCtx.Err()).To(MatchError(context.Canceled))
@@ -598,13 +645,12 @@ func leaseTestObjects(deleting bool) (*v1beta1.NodeMaintenance, *corev1.Node) {
 	node.UID = "node-uid"
 	nm := getTestNM(node.Name)
 	nm.UID = "maintenance-uid"
-	setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
 	if deleting {
 		nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
 		nm.DeletionTimestamp = ptr.To(metav1.Now())
 		nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
 		node.Spec.Unschedulable = true
-		node.Spec.Taints = slices.Concat(node.Spec.Taints, []corev1.Taint{nodeUnschedulableTaint, drainTaint})
+		node.Spec.Taints = slices.Concat(node.Spec.Taints, []corev1.Taint{drainTaint})
 	}
 	return nm, node
 }
@@ -623,27 +669,20 @@ func newLeaseTestReconciler(t *testing.T, lm lease.Manager, funcs interceptor.Fu
 	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
 	g.Expect(coordv1.AddToScheme(scheme)).To(Succeed())
 	g.Expect(v1beta1.AddToScheme(scheme)).To(Succeed())
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "node-coordination"}})...).
 		WithStatusSubresource(&v1beta1.NodeMaintenance{}).WithInterceptorFuncs(funcs).Build()
-	transport := leaseTestTransport(func(req *http.Request) (*http.Response, error) {
-		name, isNode := strings.CutPrefix(req.URL.Path, "/api/v1/nodes/")
-		if req.Method != http.MethodGet || !isNode {
-			return nil, fmt.Errorf("unexpected API call: %s %s", req.Method, req.URL.Path)
-		}
-		node := &corev1.Node{}
-		if err := cl.Get(req.Context(), client.ObjectKey{Name: name}, node); err != nil {
-			var status *apiErrors.StatusError
-			if errors.As(err, &status) {
-				return leaseTestResponse(int(status.ErrStatus.Code), &status.ErrStatus)
-			}
-			return nil, err
-		}
-		return leaseTestResponse(200, node)
-	})
 	return &NodeMaintenanceReconciler{
 		Client: cl, APIReader: cl, LeaseManager: lm, Recorder: record.NewFakeRecorder(10),
-		MgrConfig: &rest.Config{Host: "https://test", QPS: -1, Transport: transport},
+		DrainManager: newTestDrainManager(t, newDrainTestServer().roundTrip, DefaultDrainConfig()),
 	}
+}
+
+func testLeaseManager(t *testing.T, cl client.Client) lease.Manager {
+	t.Helper()
+	t.Setenv(lease.NSEnvVar, "")
+	manager, err := lease.NewManager(cl, LeaseHolderIdentity, LeaseDuration)
+	NewWithT(t).Expect(err).NotTo(HaveOccurred())
+	return manager
 }
 
 type leaseTestTransport func(*http.Request) (*http.Response, error)

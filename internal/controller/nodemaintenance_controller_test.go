@@ -4,7 +4,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"reflect"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -70,12 +68,12 @@ var _ = Describe("Node Maintenance", func() {
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, node)).To(Succeed())
 					Expect(isTaintExist(node, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
 					By("Adding drain taint")
-					Expect(r.syncTaints(ctx, node, true, nodeUnschedulableTaint, drainTaint)).To(Succeed())
+					Expect(r.syncNodeMaintenance(ctx, node, true, "")).To(Succeed())
 					taintedNode := &corev1.Node{}
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, taintedNode)).To(Succeed())
 					Expect(isTaintExist(taintedNode, drainTaint.Key, drainTaint.Effect)).To(BeTrue())
 					By("Removing drain taint")
-					Expect(r.syncTaints(ctx, taintedNode, false, nodeUnschedulableTaint, drainTaint)).To(Succeed())
+					Expect(r.syncNodeMaintenance(ctx, taintedNode, false, v1beta1.SchedulingUncordoned)).To(Succeed())
 					unTaintedNode := &corev1.Node{}
 					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: taintedNodeName}, unTaintedNode)).To(Succeed())
 					Expect(isTaintExist(unTaintedNode, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
@@ -87,12 +85,12 @@ var _ = Describe("Node Maintenance", func() {
 
 		It("should not update the node during cleanup without a snapshot", func() {
 			nodeOne.Spec.Unschedulable = true
-			nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, nodeUnschedulableTaint, drainTaint)
+			nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, builtinUnschedulableTaint, drainTaint)
 			Expect(k8sClient.Create(ctx, nodeOne)).To(Succeed())
 			DeferCleanup(k8sClient.Delete, ctx, nodeOne)
 
 			before := nodeOne.DeepCopy()
-			Expect(r.clearNodeMaintenance(ctx, nodeOne, "")).To(Succeed())
+			Expect(r.syncNodeMaintenance(ctx, nodeOne, false, "")).To(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOne), nodeOne)).To(Succeed())
 			Expect(nodeOne.ResourceVersion).To(Equal(before.ResourceVersion))
 			Expect(nodeOne.Spec).To(Equal(before.Spec))
@@ -145,14 +143,14 @@ var _ = Describe("Node Maintenance", func() {
 
 				By("Check node taints")
 				Expect(isTaintExist(node, drainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
-				Expect(isTaintExist(node, nodeUnschedulableTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
+				Expect(node.Spec.Taints).NotTo(ContainElement(builtinUnschedulableTaint), "envtest has no Node controller and KNM does not add the builtin taint")
 
 				const remediationLabel = "remediation.medik8s.io/exclude-from-remediation"
 				Expect(node.Labels).NotTo(HaveKey(remediationLabel))
 
 				By("Ignoring status-only updates")
 				nodeKey, nmKey := client.ObjectKeyFromObject(node), client.ObjectKeyFromObject(nm)
-				currentLease, err := r.LeaseManager.GetLease(ctx, node)
+				currentLease, err := readTestLease(ctx, node)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(currentLease.Namespace).To(Equal("node-coordination"))
 				meta.SetStatusCondition(&maintenance.Status.Conditions, metav1.Condition{
@@ -160,7 +158,7 @@ var _ = Describe("Node Maintenance", func() {
 				})
 				Expect(k8sClient.Status().Update(ctx, maintenance)).To(Succeed())
 				Consistently(func(g Gomega) {
-					latest, err := r.LeaseManager.GetLease(ctx, node)
+					latest, err := readTestLease(ctx, node)
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(latest.ResourceVersion).To(Equal(currentLease.ResourceVersion))
 				}, time.Second, 100*time.Millisecond).Should(Succeed())
@@ -176,8 +174,8 @@ var _ = Describe("Node Maintenance", func() {
 				Eventually(func(g Gomega) {
 					g.Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
 					g.Expect(currentNode.Spec.Unschedulable).To(BeTrue())
-					g.Expect(currentNode.Spec.Taints).To(ConsistOf(drainTaint, nodeUnschedulableTaint, getNode(node.Name).Spec.Taints[0]))
-					renewedLease, err := r.LeaseManager.GetLease(ctx, node)
+					g.Expect(currentNode.Spec.Taints).To(ConsistOf(drainTaint, getNode(node.Name).Spec.Taints[0]))
+					renewedLease, err := readTestLease(ctx, node)
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(renewedLease.UID).To(Equal(currentLease.UID))
 					g.Expect(renewedLease.Spec.RenewTime.After(currentLease.Spec.RenewTime.Time)).To(BeTrue())
@@ -206,10 +204,10 @@ var _ = Describe("Node Maintenance", func() {
 					g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, nmKey, current))).To(BeTrue())
 					g.Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
 					g.Expect(currentNode.Spec.Unschedulable).To(BeFalse())
-					g.Expect(currentNode.Spec.Taints).NotTo(ContainElement(nodeUnschedulableTaint))
+					g.Expect(currentNode.Spec.Taints).NotTo(ContainElement(builtinUnschedulableTaint))
 					g.Expect(isTaintExist(currentNode, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
 					g.Expect(currentNode.Labels).To(HaveKeyWithValue(remediationLabel, "true"))
-					_, err := r.LeaseManager.GetLease(ctx, node)
+					_, err := readTestLease(ctx, node)
 					g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 				verifyEvent(corev1.EventTypeNormal, utils.EventReasonRemovedMaintenance, utils.EventMessageRemovedMaintenance)
@@ -219,7 +217,7 @@ var _ = Describe("Node Maintenance", func() {
 				current := &v1beta1.NodeMaintenance{}
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), current)).To(Succeed())
 				expectReady(Default, current, metav1.ConditionTrue, reasonMaintenanceActive)
-				held, err := r.LeaseManager.GetLease(ctx, nodeOne)
+				held, err := readTestLease(ctx, nodeOne)
 				Expect(err).NotTo(HaveOccurred())
 				held.Spec.HolderIdentity = ptr.To("another-holder")
 				held.Spec.RenewTime = ptr.To(metav1.NowMicro())
@@ -236,6 +234,11 @@ var _ = Describe("Node Maintenance", func() {
 					g.Expect(pod.DeletionTimestamp.IsZero()).To(BeTrue())
 				}, time.Second, 100*time.Millisecond).Should(Succeed())
 
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nm), current)).To(Succeed())
+					expectReady(g, current, metav1.ConditionUnknown, reasonReconcileError)
+				}, defaultTimeout, defaultInterval).Should(Succeed())
+
 				By("Allowing the scheduled Lease retry to take over, without another Pod or Node event")
 				held.Spec.RenewTime = ptr.To(metav1.NewMicroTime(time.Now().Add(-2 * LeaseDuration)))
 				Expect(k8sClient.Update(ctx, held)).To(Succeed())
@@ -245,10 +248,10 @@ var _ = Describe("Node Maintenance", func() {
 			})
 		})
 		It("deletes a request still waiting on a foreign Lease without changing the node or evicting pods", func() {
-			foreign, err := lease.NewManager(k8sClient, "another-holder")
+			foreign, err := lease.NewManager(k8sClient, "another-holder", LeaseDuration)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(foreign.RequestLease(ctx, nodeOne, LeaseDuration)).To(Succeed())
-			held, err := foreign.GetLease(ctx, nodeOne)
+			Expect(foreign.Acquire(ctx, nodeOne)).To(Succeed())
+			held, err := readTestLease(ctx, nodeOne)
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(k8sClient.Delete, ctx, held)
 			nm := getTestNM(nodeOne.Name)
@@ -265,7 +268,7 @@ var _ = Describe("Node Maintenance", func() {
 			Eventually(func() error {
 				return k8sClient.Get(ctx, key, nm)
 			}, defaultTimeout, defaultInterval).Should(Satisfy(apierrors.IsNotFound))
-			current, err := foreign.GetLease(ctx, nodeOne)
+			current, err := readTestLease(ctx, nodeOne)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(current.ResourceVersion).To(Equal(held.ResourceVersion))
 			node := &corev1.Node{}
@@ -280,7 +283,7 @@ var _ = Describe("Node Maintenance", func() {
 		When("the node was already cordoned", func() {
 			BeforeEach(func() {
 				nodeOne.Spec.Unschedulable = true
-				nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, nodeUnschedulableTaint)
+				nodeOne.Spec.Taints = append(nodeOne.Spec.Taints, builtinUnschedulableTaint)
 				Expect(k8sClient.Update(ctx, nodeOne)).To(Succeed())
 
 				nm = getTestNM(taintedNodeName)
@@ -307,7 +310,7 @@ var _ = Describe("Node Maintenance", func() {
 				}, defaultTimeout, defaultInterval).Should(BeTrue())
 				Expect(k8sClient.Get(ctx, nodeKey, node)).To(Succeed())
 				Expect(node.Spec.Unschedulable).To(BeTrue())
-				Expect(node.Spec.Taints).To(ContainElement(nodeUnschedulableTaint))
+				Expect(node.Spec.Taints).To(ContainElement(builtinUnschedulableTaint))
 				Expect(node.Spec.Taints).NotTo(ContainElement(drainTaint))
 			})
 		})
@@ -418,7 +421,7 @@ var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode
 		expectReady(g, nm, metav1.ConditionFalse, reasonNodeNotFound)
 	}, defaultTimeout, defaultInterval).Should(Succeed())
 
-	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: r.Scheme})
+	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 	Expect(err).NotTo(HaveOccurred())
 	patches, requests := 0, 0
 	before := nm.DeepCopy()
@@ -452,35 +455,41 @@ var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode
 			return err
 		},
 	})
-	reconciler.MgrConfig = &rest.Config{Host: "https://test", Transport: leaseTestTransport(func(req *http.Request) (*http.Response, error) {
-		Expect(req.Method).To(Equal(http.MethodGet))
-		Expect(req.URL.Path).To(Equal("/api/v1/nodes/" + nm.Name))
-		return leaseTestResponse(http.StatusOK, getNode(nm.Name))
-	})}
-	reconciler.LeaseManager = fakeLeaseManager{request: func(context.Context, client.Object, time.Duration) error {
+	reconciler.APIReader = interceptor.NewClient(cl, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if node, ok := obj.(*corev1.Node); ok {
+				Expect(key.Name).To(Equal(nm.Name))
+				getNode(nm.Name).DeepCopyInto(node)
+				return nil
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+	reconciler.LeaseManager = fakeLeaseManager{acquire: func(context.Context, *corev1.Node) error {
 		Expect(mode).To(Equal("concurrent metadata"), "acquired a Lease without a confirmed Finalizer write")
 		requests++
 		return lease.AlreadyHeldError{}
 	}}
 	result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	if mode != "concurrent metadata" {
-		Expect(patches).To(Equal(1))
-		Expect(requests).To(BeZero())
-	}
+	Expect(patches).To(Equal(1), "do not retry Finalizer patches locally")
+	Expect(requests).To(BeZero())
 	switch mode {
 	case "concurrent metadata":
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		Expect(result).To(Equal(ctrl.Result{}))
+		result, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(LeaseAcquireRetryInterval))
+		Expect(result.RequeueAfter).To(Equal(PendingRequeueInterval))
 		Expect(requests).To(Equal(1))
 		Expect(patches).To(Equal(2))
 		Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
 		Expect(nm.Finalizers).To(ConsistOf("test/blocker", v1beta1.NodeMaintenanceFinalizer))
 		Expect(nm.Annotations).To(HaveKeyWithValue("test/concurrent", "keep"))
 		Expect(nm.Spec).To(Equal(before.Spec))
-		Expect(nm.Status).To(Equal(before.Status))
+		Expect(nm.Status.OriginalScheduling).To(Equal(before.Status.OriginalScheduling))
+		expectReady(Default, nm, metav1.ConditionUnknown, reasonReconcileError)
 	case "deleting with another finalizer":
-		Expect(err).To(MatchError(ContainSubstring("is being deleted")))
-		Expect(apierrors.IsConflict(err)).To(BeFalse())
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
 		Expect(k8sClient.Get(ctx, key, nm)).To(Succeed())
 		Expect(nm.DeletionTimestamp.IsZero()).To(BeFalse())
 		Expect(nm.Finalizers).To(Equal([]string{"test/blocker"}))

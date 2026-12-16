@@ -56,6 +56,9 @@ done
 cp -R config "$work/config"
 (cd "$work/config/manager" && "$kustomize" edit set image "controller=$image")
 "$kustomize" build "$work/config/default" | kubectl apply -f -
+# Keep the admission webhook off the workers even after restarting the manager.
+kubectl -n "$ns" patch "$manager" --type=merge \
+    -p "{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$cluster-control-plane\"}}}}}"
 kubectl -n "$ns" rollout status "$manager" --timeout=120s
 for ((i = 0; i < 30; i++)); do
     if kubectl -n "$ns" logs "$manager" --request-timeout=5s | grep -E 'Starting workers.*"controller": *"nodemaintenance".*"worker count": *4[,}]'; then
@@ -213,6 +216,7 @@ test "$(kubectl get "$pdb_nm" -o 'jsonpath={.status.blockedEvictions[*].name}')"
 test -z "$(kubectl get pod a-pdb b-pdb -o 'jsonpath={.items[*].metadata.deletionTimestamp}')"
 kubectl wait "$pdb_nm" --for=jsonpath='{.status.terminatingPods[0].name}'=z-slow --timeout=15s
 kubectl wait "$pdb_nm" --for=condition=Ready=false --timeout=10s
+kubectl wait "$pdb_nm" --for=jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'=EvictionBlocked --timeout=15s
 
 # Restart during maintenance, then unblock the pending pods. The held pod
 # stays Terminating across the restart and must not make the request Ready.
@@ -255,11 +259,17 @@ done
 for target in "${held_nodes[@]}"; do
     kubectl wait "nm/$target" --for="jsonpath={.status.terminatingPods[?(@.name==\"hold-$target\")].name}=hold-$target" --timeout=30s
 done
+# Start the fifth task on an already-cordoned node to also check restoration.
+kubectl cordon "$fifth"
 fifth_start=$SECONDS
 kubectl create -f <(maintenance_manifest "$fifth" "$fifth")
 kubectl wait "nm/$fifth" --for=condition=Ready --timeout=30s
+test "$(kubectl get "nm/$fifth" -o 'jsonpath={.status.originalScheduling}')" = Cordoned
 printf 'Fifth node reached Ready in %ss while the first four pods were still terminating.\n' "$((SECONDS - fifth_start))"
 kubectl delete "nm/$fifth" --timeout=30s
+test "$(kubectl get node "$fifth" -o 'jsonpath={.spec.unschedulable}')" = true
+test -z "$(kubectl get node "$fifth" -o "jsonpath=$taint")"
+kubectl uncordon "$fifth"
 for target in "${held_nodes[@]}"; do
     kubectl delete "nm/$target" --timeout=30s
     test "$(kubectl get node "$target" -o 'jsonpath={.spec.unschedulable}')" != true

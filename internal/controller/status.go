@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -19,17 +20,14 @@ import (
 )
 
 const (
-	reasonInitializing         = "Initializing"
-	reasonDraining             = "Draining"
-	reasonEvictionBlocked      = "EvictionBlocked"
-	reasonDrainError           = "DrainError"
-	reasonMaintenanceActive    = "MaintenanceActive"
-	reasonNodeNotFound         = "NodeNotFound"
-	reasonInitializationFailed = "InitializationFailed"
-	reasonReconcileError       = "ReconcileError"
-	reasonLeaseLost            = "LeaseLost"
+	reasonDraining          = "Draining"
+	reasonEvictionBlocked   = "EvictionBlocked"
+	reasonMaintenanceActive = "MaintenanceActive"
+	reasonNodeNotFound      = "NodeNotFound"
+	reasonReconcileError    = "ReconcileError"
+	reasonLeaseLost         = "LeaseLost"
 
-	messageMaintenanceActive = "Node is cordoned and all evictable pods have been evicted."
+	messageMaintenanceActive = "Node is cordoned and all evictable pods have been removed."
 )
 
 func readyCondition(status *v1beta1.NodeMaintenanceStatus) *metav1.Condition {
@@ -51,13 +49,9 @@ func setReadyCondition(nm *v1beta1.NodeMaintenance, status metav1.ConditionStatu
 	})
 }
 
-func initMaintenanceStatus(nm *v1beta1.NodeMaintenance) {
-	if ready := readyCondition(&nm.Status); ready == nil || ready.Reason == reasonInitializationFailed {
-		setReadyCondition(nm, metav1.ConditionUnknown, reasonInitializing, "Initializing node maintenance.")
-	}
-}
+var errSnapshotConflict = errors.New("original scheduling status conflict")
 
-func (r *NodeMaintenanceReconciler) ensureOriginalScheduling(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node, before *v1beta1.NodeMaintenanceStatus) error {
+func (r *NodeMaintenanceReconciler) ensureOriginalScheduling(ctx context.Context, nm *v1beta1.NodeMaintenance, node *corev1.Node) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -65,32 +59,24 @@ func (r *NodeMaintenanceReconciler) ensureOriginalScheduling(ctx context.Context
 	case v1beta1.SchedulingCordoned, v1beta1.SchedulingUncordoned:
 		return nil
 	case "":
-		// The snapshot has not been persisted.
 	default:
 		return fmt.Errorf("invalid original scheduling state: %q", nm.Status.OriginalScheduling)
 	}
 
-	previousStatus := nm.Status.DeepCopy()
-	nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
+	// Keep an unconfirmed snapshot out of the later observation write.
+	snapshot := nm.DeepCopy()
+	snapshot.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
 	if node.Spec.Unschedulable {
-		nm.Status.OriginalScheduling = v1beta1.SchedulingCordoned
+		snapshot.Status.OriginalScheduling = v1beta1.SchedulingCordoned
 	}
-	if err := r.syncStatus(ctx, nm, before); err != nil {
-		// Prevent finish from saving an unconfirmed snapshot.
-		previousStatus.DeepCopyInto(&nm.Status)
+	if err := r.syncStatus(ctx, snapshot, &nm.Status); err != nil {
+		if apiErrors.IsConflict(err) {
+			return fmt.Errorf("%w: %w", errSnapshotConflict, err)
+		}
 		return fmt.Errorf("save original scheduling state: %w", err)
 	}
-	nm.Status.DeepCopyInto(before)
+	*nm = *snapshot
 	return nil
-}
-
-func updateDrainInventory(status *v1beta1.NodeMaintenanceStatus, result DrainResult) {
-	status.BlockedEvictions = sortedPodRefs(result.BlockedPods)
-	if !result.HasInventory {
-		return
-	}
-	status.PendingEvictions = sortedPodRefs(result.PendingPods)
-	status.TerminatingPods = sortedPodRefs(result.TerminatingPods)
 }
 
 func sortedPodRefs(pods []corev1.Pod) []v1beta1.PodReference {
@@ -101,42 +87,38 @@ func sortedPodRefs(pods []corev1.Pod) []v1beta1.PodReference {
 	return refs
 }
 
-func applyMaintenanceObservation(nm *v1beta1.NodeMaintenance, result DrainResult, err error) {
+func (r *NodeMaintenanceReconciler) updateMaintenanceObservation(ctx context.Context, nm *v1beta1.NodeMaintenance, result *DrainResult, err error) error {
+	before := nm.Status.DeepCopy()
+	applyMaintenanceObservation(nm, result, err)
+	return r.syncStatus(ctx, nm, before)
+}
+
+func applyMaintenanceObservation(nm *v1beta1.NodeMaintenance, result *DrainResult, err error) {
+	if result != nil {
+		nm.Status.PendingEvictions = sortedPodRefs(result.PendingPods)
+		nm.Status.TerminatingPods = sortedPodRefs(result.TerminatingPods)
+		nm.Status.BlockedEvictions = sortedPodRefs(result.BlockedPods)
+	}
 	var lost leaseRenewalError
 	var missing nodeNotFoundError
 	switch {
 	case errors.As(err, &lost):
 		setReadyCondition(nm, metav1.ConditionUnknown, reasonLeaseLost, err.Error())
-		return
 	case errors.As(err, &missing):
 		setReadyCondition(nm, metav1.ConditionFalse, reasonNodeNotFound, err.Error())
-		return
 	case err != nil:
 		setReadyCondition(nm, metav1.ConditionUnknown, reasonReconcileError, err.Error())
-		return
-	case !result.Started:
-		return
-	}
-
-	updateDrainInventory(&nm.Status, result)
-	message := fmt.Sprintf("%d pending, %d terminating, %d blocked.",
-		len(nm.Status.PendingEvictions), len(nm.Status.TerminatingPods), len(nm.Status.BlockedEvictions))
-	switch {
-	case !result.InventoryKnown:
-		if result.InventoryErr != nil {
-			message += " Observation failed: " + result.InventoryErr.Error()
-		}
-		setReadyCondition(nm, metav1.ConditionUnknown, reasonDrainError, message)
-	case result.DispatchErr != nil:
-		setReadyCondition(nm, metav1.ConditionUnknown, reasonDrainError, message+" "+result.DispatchErr.Error())
-	case result.Completed:
+	case result == nil:
+		setReadyCondition(nm, metav1.ConditionUnknown, reasonReconcileError, "Pod inventory is unavailable.")
+	case result.Completed():
 		setReadyCondition(nm, metav1.ConditionTrue, reasonMaintenanceActive, messageMaintenanceActive)
-	case result.BlockedErr != nil:
-		setReadyCondition(nm, metav1.ConditionFalse, reasonEvictionBlocked, message+" "+result.BlockedErr.Error())
-	case result.AttemptErr != nil:
-		setReadyCondition(nm, metav1.ConditionFalse, reasonDrainError, message+" "+result.AttemptErr.Error())
 	default:
-		setReadyCondition(nm, metav1.ConditionFalse, reasonDraining, message)
+		message := fmt.Sprintf("%d pending, %d terminating, %d blocked.", len(result.PendingPods), len(result.TerminatingPods), len(result.BlockedPods))
+		reason := reasonDraining
+		if len(result.BlockedPods) > 0 {
+			reason = reasonEvictionBlocked
+		}
+		setReadyCondition(nm, metav1.ConditionFalse, reason, message)
 	}
 }
 

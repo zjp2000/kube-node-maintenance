@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -28,16 +27,17 @@ const (
 )
 
 type Manager interface {
-	// RequestLease creates or renews a lease, or returns AlreadyHeldError if someone else holds it.
-	RequestLease(ctx context.Context, obj client.Object, leaseDuration time.Duration) error
-	// GetLease fetches the lease for the object.
-	GetLease(ctx context.Context, obj client.Object) (*coordv1.Lease, error)
+	// Acquire creates or renews a node's lease, or returns AlreadyHeldError if someone else holds it.
+	Acquire(ctx context.Context, node *v1.Node) error
+	// Release deletes the node's lease only if it is still owned by this holder.
+	Release(ctx context.Context, nodeName string) error
 }
 
 type manager struct {
 	client.Client
 	holderIdentity string
 	namespace      string
+	leaseDuration  time.Duration
 	log            logr.Logger
 }
 
@@ -87,7 +87,7 @@ func createLeaseNs(cl client.Client, leaseNsName string) error {
 }
 
 // NewManager initializes the namespace and creates a lease manager for the holder.
-func NewManager(cl client.Client, holderIdentity string) (Manager, error) {
+func NewManager(cl client.Client, holderIdentity string, leaseDuration time.Duration) (Manager, error) {
 	log := ctrl.Log.WithName("leaseManager")
 	leaseNsName := getLeaseNsName()
 	if err := setupLeaseNs(cl, log, leaseNsName); err != nil {
@@ -97,29 +97,23 @@ func NewManager(cl client.Client, holderIdentity string) (Manager, error) {
 		Client:         cl,
 		holderIdentity: holderIdentity,
 		namespace:      leaseNsName,
+		leaseDuration:  leaseDuration,
 		log:            log,
 	}, nil
 }
 
-func (l *manager) createLease(ctx context.Context, obj client.Object, duration time.Duration) error {
-	kind, _, err := getObjKindVersion(obj)
-	if err != nil {
-		l.log.Error(err, "couldn't fetch obj kind")
-		return err
-	}
-	//no need to check for error, already checked
-	owner, _ := makeExpectedOwnerOfLease(obj)
+func (l *manager) createLease(ctx context.Context, node *v1.Node) error {
 	microTimeNow := metav1.NowMicro()
 
 	lease := &coordv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            generateLeaseName(kind, obj.GetName()),
+			Name:            "node-" + node.Name,
 			Namespace:       l.namespace,
-			OwnerReferences: []metav1.OwnerReference{*owner},
+			OwnerReferences: []metav1.OwnerReference{nodeOwner(node)},
 		},
 		Spec: coordv1.LeaseSpec{
 			HolderIdentity:       &l.holderIdentity,
-			LeaseDurationSeconds: ptr.To(int32(duration.Seconds())),
+			LeaseDurationSeconds: ptr.To(int32(l.leaseDuration.Seconds())),
 			AcquireTime:          &microTimeNow,
 			RenewTime:            &microTimeNow,
 			LeaseTransitions:     ptr.To(int32(0)),
@@ -133,12 +127,12 @@ func (l *manager) createLease(ctx context.Context, obj client.Object, duration t
 	return nil
 }
 
-func (l *manager) RequestLease(ctx context.Context, obj client.Object, leaseDuration time.Duration) error {
-	lease, err := l.GetLease(ctx, obj)
+func (l *manager) Acquire(ctx context.Context, node *v1.Node) error {
+	lease, err := l.getLease(ctx, node.Name)
 
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return l.createLease(ctx, obj, leaseDuration)
+			return l.createLease(ctx, node)
 		}
 		return err
 	}
@@ -147,7 +141,7 @@ func (l *manager) RequestLease(ctx context.Context, obj client.Object, leaseDura
 	setAcquireAndLeaseTransitions := false
 	currentTime := metav1.NowMicro()
 	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == l.holderIdentity {
-		needUpdateLease, setAcquireAndLeaseTransitions = needUpdateOwnedLease(lease, currentTime, leaseDuration)
+		needUpdateLease, setAcquireAndLeaseTransitions = needUpdateOwnedLease(lease, currentTime, l.leaseDuration)
 		if needUpdateLease {
 			l.log.V(1).Info("Renewing owned lease", "holder", l.holderIdentity, "setAcquireTime", setAcquireAndLeaseTransitions)
 		}
@@ -175,14 +169,12 @@ func (l *manager) RequestLease(ctx context.Context, obj client.Object, leaseDura
 				lease.Spec.LeaseTransitions = ptr.To(int32(1))
 			}
 		}
-		//no need to check for error, was already checked at the top getLease statement
-		owner, _ := makeExpectedOwnerOfLease(obj)
-		lease.ObjectMeta.OwnerReferences = []metav1.OwnerReference{*owner}
+		lease.ObjectMeta.OwnerReferences = []metav1.OwnerReference{nodeOwner(node)}
 		lease.Spec.HolderIdentity = &l.holderIdentity
-		lease.Spec.LeaseDurationSeconds = ptr.To(int32(leaseDuration.Seconds()))
+		lease.Spec.LeaseDurationSeconds = ptr.To(int32(l.leaseDuration.Seconds()))
 		lease.Spec.RenewTime = &currentTime
 		if err := l.Client.Update(ctx, lease); err != nil {
-			l.log.Error(err, "Failed to update lease", "object", obj.GetName())
+			l.log.Error(err, "Failed to update lease", "node", node.Name)
 			return err
 		}
 	}
@@ -190,17 +182,8 @@ func (l *manager) RequestLease(ctx context.Context, obj client.Object, leaseDura
 	return nil
 }
 
-func makeExpectedOwnerOfLease(obj client.Object) (*metav1.OwnerReference, error) {
-	kind, version, err := getObjKindVersion(obj)
-	if err != nil {
-		return nil, err
-	}
-	return &metav1.OwnerReference{
-		APIVersion: version,
-		Kind:       kind,
-		Name:       obj.GetName(),
-		UID:        obj.GetUID(),
-	}, nil
+func nodeOwner(node *v1.Node) metav1.OwnerReference {
+	return metav1.OwnerReference{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID}
 }
 
 func leaseDueTime(lease *coordv1.Lease) time.Time {
@@ -239,43 +222,24 @@ func isValidLease(lease *coordv1.Lease, currentTime time.Time) bool {
 	return !dueTime.Before(currentTime) && !renewTime.After(currentTime)
 }
 
-func (l *manager) GetLease(ctx context.Context, obj client.Object) (*coordv1.Lease, error) {
-	kind, _, err := getObjKindVersion(obj)
-	if err != nil {
-		l.log.Error(err, "couldn't fetch obj kind")
-		return nil, err
-	}
-	nName := apitypes.NamespacedName{Namespace: l.namespace, Name: generateLeaseName(kind, obj.GetName())}
+func (l *manager) getLease(ctx context.Context, nodeName string) (*coordv1.Lease, error) {
 	lease := &coordv1.Lease{}
-
-	if err := l.Client.Get(ctx, nName, lease); err != nil {
-		if !apierrors.IsNotFound(err) {
-			l.log.Error(err, "couldn't fetch lease")
-		}
+	if err := l.Get(ctx, client.ObjectKey{Namespace: l.namespace, Name: "node-" + nodeName}, lease); err != nil {
 		return nil, err
 	}
-
 	return lease, nil
 }
 
-func generateLeaseName(kind string, name string) string {
-	return strings.ToLower(fmt.Sprintf("%s-%s", kind, name))
-}
-
-func getObjKindVersion(obj client.Object) (string, string, error) {
-	kind := obj.GetObjectKind().GroupVersionKind().Kind
-	version := obj.GetObjectKind().GroupVersionKind().Version
-
-	if len(kind) == 0 || len(version) == 0 {
-		if _, ok := obj.(*v1.Node); ok {
-			kind = v1.SchemeGroupVersion.WithKind("Node").Kind
-			version = v1.SchemeGroupVersion.WithKind("Node").Version
-		} else if _, ok := obj.(*v1.Pod); ok {
-			kind = v1.SchemeGroupVersion.WithKind("Pod").Kind
-			version = v1.SchemeGroupVersion.WithKind("Pod").Version
-		} else {
-			return "", "", fmt.Errorf("couldn't find kind or version for obj %s", obj.GetName())
-		}
+func (l *manager) Release(ctx context.Context, nodeName string) error {
+	current, err := l.getLease(ctx, nodeName)
+	if err != nil {
+		return client.IgnoreNotFound(err)
 	}
-	return kind, version, nil
+	if current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != l.holderIdentity {
+		return nil
+	}
+	// Don't delete a Lease that was taken over after we read it.
+	return client.IgnoreNotFound(l.Delete(ctx, current, client.Preconditions{
+		UID: &current.UID, ResourceVersion: &current.ResourceVersion,
+	}))
 }

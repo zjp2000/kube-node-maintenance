@@ -36,7 +36,7 @@ func TestLeaseNamespaceCreateRace(t *testing.T) {
 					return err
 				},
 			}).Build()
-			manager, initErr := NewManager(cl, "knm")
+			manager, initErr := NewManager(cl, "knm", time.Hour)
 			g.Expect(creates).To(Equal(1))
 			if apierrors.IsAlreadyExists(err) {
 				g.Expect(initErr).NotTo(HaveOccurred())
@@ -49,7 +49,7 @@ func TestLeaseNamespaceCreateRace(t *testing.T) {
 	}
 }
 
-func TestRequestLeaseCreateRace(t *testing.T) {
+func TestAcquireCreateRace(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
 	t.Setenv(NSEnvVar, "")
@@ -81,19 +81,64 @@ func TestRequestLeaseCreateRace(t *testing.T) {
 				return conflict
 			},
 		}).Build()
-	manager, err := NewManager(cl, "knm")
+	manager, err := NewManager(cl, "knm", duration)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(manager.RequestLease(ctx, node, duration)).To(MatchError(alreadyExists))
+	g.Expect(manager.Acquire(ctx, node)).To(MatchError(alreadyExists))
 	g.Expect(gets).To(Equal(1))
-	g.Expect(manager.RequestLease(ctx, node, duration)).To(MatchError(ContainSubstring("foreign")))
+	g.Expect(manager.Acquire(ctx, node)).To(MatchError(ContainSubstring("foreign")))
 	g.Expect(gets).To(Equal(2))
 	g.Expect(creates).To(Equal(1))
 	g.Expect(updates).To(BeZero())
 
 	// A subsequent request by the current holder tries just one Update.
-	owner, err := NewManager(cl, "foreign")
+	owner, err := NewManager(cl, "foreign", 2*duration)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(owner.RequestLease(ctx, node, 2*duration)).To(MatchError(conflict))
+	g.Expect(owner.Acquire(ctx, node)).To(MatchError(conflict))
 	g.Expect(gets).To(Equal(3))
 	g.Expect(updates).To(Equal(1))
+}
+
+func TestAcquireAndReleaseNodeLease(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	t.Setenv(NSEnvVar, "custom-coordination")
+	cl := fake.NewClientBuilder().Build()
+	manager, err := NewManager(cl, "knm", time.Hour)
+	g.Expect(err).NotTo(HaveOccurred())
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "uid"}}
+	key := client.ObjectKey{Namespace: "custom-coordination", Name: "node-node"}
+	current := &coordv1.Lease{}
+	g.Expect(manager.Acquire(ctx, node)).To(Succeed())
+	g.Expect(cl.Get(ctx, key, current)).To(Succeed())
+	g.Expect(current.OwnerReferences).To(Equal([]metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID}}))
+	g.Expect(current.Spec.LeaseDurationSeconds).To(Equal(ptr.To(int32(3600))))
+	g.Expect(current.Spec.LeaseTransitions).To(Equal(ptr.To(int32(0))))
+	g.Expect(current.Spec.AcquireTime).To(Equal(current.Spec.RenewTime))
+	acquired := current.Spec.AcquireTime.DeepCopy()
+
+	renewed := metav1.NewMicroTime(time.Now().Add(-time.Minute))
+	current.Spec.RenewTime = &renewed
+	g.Expect(cl.Update(ctx, current)).To(Succeed())
+	g.Expect(manager.Acquire(ctx, node)).To(Succeed())
+	g.Expect(cl.Get(ctx, key, current)).To(Succeed())
+	g.Expect(current.Spec.AcquireTime).To(Equal(acquired))
+	g.Expect(current.Spec.RenewTime.After(renewed.Time)).To(BeTrue())
+	g.Expect(current.Spec.LeaseTransitions).To(Equal(ptr.To(int32(0))))
+
+	current.Spec.HolderIdentity = ptr.To("foreign")
+	current.Spec.RenewTime = ptr.To(metav1.NewMicroTime(time.Now().Add(-2 * time.Hour)))
+	g.Expect(cl.Update(ctx, current)).To(Succeed())
+	version := current.ResourceVersion
+	g.Expect(manager.Release(ctx, node.Name)).To(Succeed(), "an expired foreign Lease is not ours to delete")
+	g.Expect(cl.Get(ctx, key, current)).To(Succeed())
+	g.Expect(current.ResourceVersion).To(Equal(version))
+
+	g.Expect(manager.Acquire(ctx, node)).To(Succeed())
+	g.Expect(cl.Get(ctx, key, current)).To(Succeed())
+	g.Expect(current.Spec.HolderIdentity).To(Equal(ptr.To("knm")))
+	g.Expect(current.Spec.AcquireTime).To(Equal(current.Spec.RenewTime))
+	g.Expect(current.Spec.LeaseTransitions).To(Equal(ptr.To(int32(1))))
+	g.Expect(manager.Release(ctx, node.Name)).To(Succeed())
+	g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, current))).To(BeTrue())
+	g.Expect(manager.Release(ctx, node.Name)).To(Succeed())
 }

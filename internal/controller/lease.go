@@ -7,21 +7,16 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/zjp2000/kube-node-maintenance/pkg/lease"
 )
 
 const (
-	LeaseHolderIdentity       = "node-maintenance"
-	LeaseDuration             = time.Hour
-	LeaseRenewInterval        = 10 * time.Minute
-	LeaseRenewTimeout         = 10 * time.Second
-	LeaseAcquireTimeout       = 10 * time.Second
-	LeaseAcquireRetryInterval = 5 * time.Second
+	LeaseHolderIdentity = "node-maintenance"
+	LeaseDuration       = time.Hour
+	LeaseRenewInterval  = 10 * time.Minute
+	LeaseRenewTimeout   = 10 * time.Second
+	LeaseAcquireTimeout = 10 * time.Second
 )
 
 func leaseAlreadyHeld(err error) bool {
@@ -33,14 +28,14 @@ func leaseAlreadyHeld(err error) bool {
 func (r *NodeMaintenanceReconciler) acquireLease(ctx context.Context, node *corev1.Node) error {
 	ctx, cancel := context.WithTimeout(ctx, LeaseAcquireTimeout)
 	defer cancel()
-	return r.LeaseManager.RequestLease(ctx, node.DeepCopy(), LeaseDuration)
+	return r.LeaseManager.Acquire(ctx, node.DeepCopy())
 }
 
 type leaseRenewalError struct{ error }
 
 func (e leaseRenewalError) Unwrap() error { return e.error }
 
-func (r *NodeMaintenanceReconciler) runWithLeaseRenewal(ctx context.Context, node *corev1.Node, execute func(context.Context) (ctrl.Result, error)) (result ctrl.Result, err error) {
+func (r *NodeMaintenanceReconciler) runWithLeaseRenewal(ctx context.Context, node *corev1.Node, execute func(context.Context) error) (err error) {
 	workCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	renewNode := node.DeepCopy()
@@ -57,9 +52,9 @@ func (r *NodeMaintenanceReconciler) runWithLeaseRenewal(ctx context.Context, nod
 		// Joining the goroutine also synchronizes the read of renewErr.
 		<-done
 		if renewErr != nil {
-			result, err = ctrl.Result{}, leaseRenewalError{fmt.Errorf("lease renewal failed, abort maintenance: %w", renewErr)}
+			err = leaseRenewalError{fmt.Errorf("lease renewal failed, abort maintenance: %w", renewErr)}
 		} else if err == nil && ctx.Err() != nil {
-			result, err = ctrl.Result{}, ctx.Err()
+			err = ctx.Err()
 		}
 	}()
 	return execute(workCtx)
@@ -78,7 +73,7 @@ func (r *NodeMaintenanceReconciler) renewLease(ctx context.Context, node *corev1
 				return nil
 			}
 			renewCtx, cancel := context.WithTimeout(ctx, LeaseRenewTimeout)
-			err := r.LeaseManager.RequestLease(renewCtx, node.DeepCopy(), LeaseDuration)
+			err := r.LeaseManager.Acquire(renewCtx, node.DeepCopy())
 			if err == nil {
 				err = renewCtx.Err()
 			}
@@ -92,21 +87,4 @@ func (r *NodeMaintenanceReconciler) renewLease(ctx context.Context, node *corev1
 			}
 		}
 	}
-}
-
-func (r *NodeMaintenanceReconciler) releaseLease(ctx context.Context, node *corev1.Node) error {
-	current, err := r.LeaseManager.GetLease(ctx, node)
-	if apiErrors.IsNotFound(err) || leaseAlreadyHeld(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if current == nil || ptr.Deref(current.Spec.HolderIdentity, "") != LeaseHolderIdentity {
-		return nil
-	}
-	// Don't delete a Lease that was taken over after we read it.
-	return client.IgnoreNotFound(r.Delete(ctx, current, client.Preconditions{
-		UID: &current.UID, ResourceVersion: &current.ResourceVersion,
-	}))
 }

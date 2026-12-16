@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/zjp2000/kube-node-maintenance/api/v1beta1"
 	"github.com/zjp2000/kube-node-maintenance/pkg/utils"
 )
 
@@ -129,28 +130,40 @@ func TestPatchNodeWithRetry(t *testing.T) {
 	}
 }
 
-func TestSyncCordon(t *testing.T) {
+var builtinUnschedulableTaint = corev1.Taint{Key: "node.kubernetes.io/unschedulable", Effect: corev1.TaintEffectNoSchedule}
+
+func TestSyncNodeMaintenance(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		initial, want      bool
-		conflicts, patches int
-		event, fails       bool
+		name                   string
+		initial, enabled, want bool
+		original               v1beta1.SchedulingState
+		conflicts, patches     int
+		event, fails           bool
 	}{
-		{name: "cordon", want: true, patches: 1},
-		{name: "uncordon", initial: true, patches: 1, event: true},
-		{name: "uncordon after conflicts", initial: true, conflicts: 2, patches: 3, event: true},
-		{name: "no-op", patches: 0},
-		{name: "failed uncordon", initial: true, conflicts: retry.DefaultRetry.Steps, patches: retry.DefaultRetry.Steps, fails: true},
+		{name: "enter from schedulable", enabled: true, want: true, patches: 1},
+		{name: "enter from cordoned", initial: true, enabled: true, want: true, patches: 1},
+		{name: "restore cordoned", initial: true, want: true, original: v1beta1.SchedulingCordoned, patches: 1},
+		{name: "uncordon", initial: true, original: v1beta1.SchedulingUncordoned, patches: 1, event: true},
+		{name: "uncordon after conflicts", initial: true, original: v1beta1.SchedulingUncordoned, conflicts: 2, patches: 3, event: true},
+		{name: "no snapshot", initial: true, want: true},
+		{name: "invalid snapshot", initial: true, want: true, original: "invalid", fails: true},
+		{name: "failed uncordon", initial: true, original: v1beta1.SchedulingUncordoned, conflicts: retry.DefaultRetry.Steps, patches: retry.DefaultRetry.Steps, fails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			node := getNode("node")
 			node.Spec.Unschedulable = tc.initial
+			if !tc.enabled {
+				node.Spec.Taints = append(node.Spec.Taints, builtinUnschedulableTaint, drainTaint)
+			}
 			key := client.ObjectKeyFromObject(node)
 			patches := 0
 			r := newLeaseTestReconciler(t, nil, interceptor.Funcs{
 				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					patches++
+					updated := obj.(*corev1.Node)
+					g.Expect(updated.Spec.Unschedulable).To(Equal(tc.want))
+					g.Expect(hasMaintenanceTaint(updated, drainTaint)).To(Equal(tc.enabled), "cordon and taint share a patch")
 					if patches <= tc.conflicts {
 						if patches == 1 {
 							latest := &corev1.Node{}
@@ -163,11 +176,16 @@ func TestSyncCordon(t *testing.T) {
 					return cl.Patch(ctx, obj, patch, opts...)
 				},
 			}, node)
-			err := r.syncCordon(t.Context(), node, tc.want)
+			err := r.syncNodeMaintenance(t.Context(), node, tc.enabled, tc.original)
 			g.Expect(patches).To(Equal(tc.patches))
 			if tc.fails {
-				g.Expect(err).To(Satisfy(apiErrors.IsConflict))
+				if tc.conflicts > 0 {
+					g.Expect(err).To(Satisfy(apiErrors.IsConflict))
+				} else {
+					g.Expect(err).To(MatchError(ContainSubstring("invalid original scheduling state")))
+				}
 				g.Expect(node.Spec.Unschedulable).To(Equal(tc.initial))
+				g.Expect(node.Spec.Taints).To(ContainElement(drainTaint))
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(node.Spec.Unschedulable).To(Equal(tc.want))
@@ -175,6 +193,8 @@ func TestSyncCordon(t *testing.T) {
 					g.Expect(node.Spec.ProviderID).To(Equal("other-controller"))
 				}
 			}
+			g.Expect(hasMaintenanceTaint(node, builtinUnschedulableTaint)).To(Equal(!tc.enabled))
+			g.Expect(node.Spec.Taints).To(ContainElement(getNode(node.Name).Spec.Taints[0]))
 			events := r.Recorder.(*record.FakeRecorder).Events
 			if tc.event {
 				g.Expect(events).To(Receive(ContainSubstring(utils.EventReasonUncordonNode)))
@@ -189,10 +209,10 @@ var _ = It("reapplies taints after real Node status and spec conflicts", func() 
 	removed := corev1.Taint{Key: "test/removed", Effect: corev1.TaintEffectNoSchedule}
 	added := corev1.Taint{Key: "test/added", Effect: corev1.TaintEffectNoSchedule}
 	node := getNode("taint-conflict-node")
-	node.Spec.Taints = []corev1.Taint{retained, removed}
+	node.Spec.Taints = []corev1.Taint{retained, removed, builtinUnschedulableTaint}
 	Expect(k8sClient.Create(ctx, node)).To(Succeed())
 	DeferCleanup(k8sClient.Delete, ctx, node)
-	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: r.Scheme})
+	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 	Expect(err).NotTo(HaveOccurred())
 	reconciler := NodeMaintenanceReconciler{APIReader: r.APIReader, Recorder: r.Recorder}
 	patches := 0
@@ -206,7 +226,7 @@ var _ = It("reapplies taints after real Node status and spec conflicts", func() 
 					latest.Status.NodeInfo.BootID = "other-boot"
 					Expect(cl.Status().Update(ctx, latest)).To(Succeed())
 				} else {
-					latest.Spec.Taints = []corev1.Taint{retained, added}
+					latest.Spec.Taints = []corev1.Taint{retained, added, builtinUnschedulableTaint}
 					latest.Spec.ProviderID = "test://concurrent-provider"
 					Expect(cl.Update(ctx, latest)).To(Succeed())
 				}
@@ -218,18 +238,20 @@ var _ = It("reapplies taints after real Node status and spec conflicts", func() 
 		},
 	})
 
-	Expect(reconciler.syncTaints(ctx, node, true, drainTaint, nodeUnschedulableTaint)).To(Succeed())
+	Expect(reconciler.syncNodeMaintenance(ctx, node, true, "")).To(Succeed())
 	Expect(patches).To(Equal(3))
-	Expect(node.Spec.Taints).To(Equal([]corev1.Taint{retained, added, drainTaint, nodeUnschedulableTaint}))
+	Expect(node.Spec.Taints).To(Equal([]corev1.Taint{retained, added, builtinUnschedulableTaint, drainTaint}))
 	Expect(node.Status.NodeInfo.BootID).To(Equal("other-boot"))
 	Expect(node.Spec.ProviderID).To(Equal("test://concurrent-provider"))
-	duplicate := drainTaint
-	duplicate.Value = "different-value"
-	Expect(reconciler.syncTaints(ctx, node, true, duplicate, nodeUnschedulableTaint)).To(Succeed())
+	Expect(node.Spec.Unschedulable).To(BeTrue())
+	node.Spec.Taints[len(node.Spec.Taints)-1].Value = "different-value"
+	Expect(k8sClient.Update(ctx, node)).To(Succeed())
+	Expect(reconciler.syncNodeMaintenance(ctx, node, true, "")).To(Succeed())
 	Expect(patches).To(Equal(3))
-	Expect(reconciler.syncTaints(ctx, node, false, duplicate, nodeUnschedulableTaint)).To(Succeed())
+	Expect(reconciler.syncNodeMaintenance(ctx, node, false, v1beta1.SchedulingUncordoned)).To(Succeed())
 	Expect(patches).To(Equal(4))
-	Expect(node.Spec.Taints).To(Equal([]corev1.Taint{retained, added}))
-	Expect(reconciler.syncTaints(ctx, node, false, duplicate, nodeUnschedulableTaint)).To(Succeed())
+	Expect(node.Spec.Unschedulable).To(BeFalse())
+	Expect(node.Spec.Taints).To(Equal([]corev1.Taint{retained, added, builtinUnschedulableTaint}))
+	Expect(reconciler.syncNodeMaintenance(ctx, node, false, v1beta1.SchedulingUncordoned)).To(Succeed())
 	Expect(patches).To(Equal(4))
 })
