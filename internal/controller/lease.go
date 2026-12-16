@@ -13,8 +13,8 @@ import (
 
 const (
 	LeaseHolderIdentity = "node-maintenance"
-	LeaseDuration       = time.Hour
-	LeaseRenewInterval  = 10 * time.Minute
+	LeaseDuration       = 5 * time.Minute
+	LeaseRenewInterval  = 30 * time.Second
 	LeaseRenewTimeout   = 10 * time.Second
 	LeaseAcquireTimeout = 10 * time.Second
 )

@@ -103,7 +103,7 @@ func TestAcquireAndReleaseNodeLease(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv(NSEnvVar, "custom-coordination")
 	cl := fake.NewClientBuilder().Build()
-	manager, err := NewManager(cl, "knm", time.Hour)
+	manager, err := NewManager(cl, "knm", 5*time.Minute)
 	g.Expect(err).NotTo(HaveOccurred())
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "uid"}}
 	key := client.ObjectKey{Namespace: "custom-coordination", Name: "node-node"}
@@ -111,16 +111,18 @@ func TestAcquireAndReleaseNodeLease(t *testing.T) {
 	g.Expect(manager.Acquire(ctx, node)).To(Succeed())
 	g.Expect(cl.Get(ctx, key, current)).To(Succeed())
 	g.Expect(current.OwnerReferences).To(Equal([]metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID}}))
-	g.Expect(current.Spec.LeaseDurationSeconds).To(Equal(ptr.To(int32(3600))))
+	g.Expect(current.Spec.LeaseDurationSeconds).To(Equal(ptr.To(int32(300))))
 	g.Expect(current.Spec.LeaseTransitions).To(Equal(ptr.To(int32(0))))
 	g.Expect(current.Spec.AcquireTime).To(Equal(current.Spec.RenewTime))
 	acquired := current.Spec.AcquireTime.DeepCopy()
 
 	renewed := metav1.NewMicroTime(time.Now().Add(-time.Minute))
 	current.Spec.RenewTime = &renewed
+	current.Spec.LeaseDurationSeconds = ptr.To(int32(3600)) // Simulate a Lease from before the upgrade.
 	g.Expect(cl.Update(ctx, current)).To(Succeed())
 	g.Expect(manager.Acquire(ctx, node)).To(Succeed())
 	g.Expect(cl.Get(ctx, key, current)).To(Succeed())
+	g.Expect(current.Spec.LeaseDurationSeconds).To(Equal(ptr.To(int32(300))))
 	g.Expect(current.Spec.AcquireTime).To(Equal(acquired))
 	g.Expect(current.Spec.RenewTime.After(renewed.Time)).To(BeTrue())
 	g.Expect(current.Spec.LeaseTransitions).To(Equal(ptr.To(int32(0))))

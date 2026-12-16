@@ -9,13 +9,21 @@ held_nodes=("$worker" "$cluster-worker2" "$cluster-worker3" "$cluster-worker4")
 fifth="$cluster-worker5"
 ns=kube-node-maintenance-system
 manager=deployment/kube-node-maintenance-controller-manager
+manager_selector='control-plane=controller-manager,app.kubernetes.io/name=kube-node-maintenance'
+leader_lease=lease/eb164861.zjp2000.github.io
+worker_log='Starting workers.*"controller": *"nodemaintenance".*"worker count": *4[,}]'
 kind=${KIND:-kind}
 kustomize=$(realpath "$1")
 
 cleanup() {
     local status=$?
+    if [[ -n ${admission_pid:-} ]]; then
+        touch "$work/stop-admission"
+        wait "$admission_pid" || status=1
+    fi
     if (( status != 0 )) && [[ -s $KUBECONFIG ]]; then
-        kubectl --request-timeout=10s -n "$ns" logs "$manager" --tail=100 || true
+        kubectl --request-timeout=10s -n "$ns" get "$leader_lease" -o yaml || true
+        kubectl --request-timeout=10s -n "$ns" logs -l "$manager_selector" --prefix --tail=100 || true
         kubectl --request-timeout=10s get nodes,pods -A -o wide || true
     fi
     "$kind" delete cluster --name "$cluster" --kubeconfig "$KUBECONFIG" || status=1
@@ -40,8 +48,9 @@ nodes:
 - role: worker
 YAML
 "$kind" create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.35.8 --config "$work/kind.yaml" --wait 120s
-# Keep the operator and cert-manager off all workers under test.
-kubectl taint node "$cluster-control-plane" node-role.kubernetes.io/control-plane:NoSchedule-
+# Start with just one schedulable node; cert-manager and the baseline tests stay there.
+control_plane="$cluster-control-plane"
+kubectl taint node "$control_plane" node-role.kubernetes.io/control-plane:NoSchedule-
 kubectl cordon "${held_nodes[@]}" "$fifth"
 docker image inspect busybox:1.37 >/dev/null 2>&1 || docker pull busybox:1.37
 "$kind" load docker-image --name "$cluster" "$image" busybox:1.37
@@ -56,20 +65,38 @@ done
 cp -R config "$work/config"
 (cd "$work/config/manager" && "$kustomize" edit set image "controller=$image")
 "$kustomize" build "$work/config/default" | kubectl apply -f -
-# Keep the admission webhook off the workers even after restarting the manager.
+# Keep Manager off the workers during the baseline maintenance scenarios.
 kubectl -n "$ns" patch "$manager" --type=merge \
-    -p "{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$cluster-control-plane\"}}}}}"
+    -p "{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$control_plane\"}}}}}"
 kubectl -n "$ns" rollout status "$manager" --timeout=120s
-for ((i = 0; i < 30; i++)); do
-    if kubectl -n "$ns" logs "$manager" --request-timeout=5s | grep -E 'Starting workers.*"controller": *"nodemaintenance".*"worker count": *4[,}]'; then
-        break
-    fi
-    sleep 1
-done
-if (( i == 30 )); then
-    echo 'NodeMaintenance controller did not start with 4 workers' >&2
-    exit 1
-fi
+test "$(kubectl -n "$ns" get "$manager" -o 'jsonpath={.spec.replicas}/{.status.readyReplicas}')" = 3/3
+
+eventually() {
+    local deadline=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        if (( SECONDS >= deadline )); then
+            printf 'Timed out waiting for: %s\n' "$*" >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+leader_holder() {
+    kubectl --request-timeout=5s -n "$ns" get "$leader_lease" -o 'jsonpath={.spec.holderIdentity}'
+}
+
+leader_started() {
+    local holder logs
+    holder=$(leader_holder) || return 1
+    [[ -n $holder && $holder != "$1" ]] || return 1
+    # client-go uses <pod hostname>_<UUID> as its identity.
+    logs=$(kubectl --request-timeout=5s -n "$ns" logs "${holder%_*}") || return 1
+    grep -Eq "$worker_log" <<< "$logs"
+}
+
+eventually 90 leader_started ''
 kubectl wait validatingwebhookconfiguration/kube-node-maintenance-validating-webhook-configuration \
     --for=jsonpath='{.webhooks[0].clientConfig.caBundle}' --timeout=60s
 
@@ -218,12 +245,48 @@ kubectl wait "$pdb_nm" --for=jsonpath='{.status.terminatingPods[0].name}'=z-slow
 kubectl wait "$pdb_nm" --for=condition=Ready=false --timeout=10s
 kubectl wait "$pdb_nm" --for=jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'=EvictionBlocked --timeout=15s
 
-# Restart during maintenance, then unblock the pending pods. The held pod
-# stays Terminating across the restart and must not make the request Ready.
-kubectl -n "$ns" rollout restart "$manager"
-kubectl -n "$ns" rollout status "$manager" --timeout=120s
+# Continuously probe admission across leader deletion and the rolling restart.
+# Allow transient routing errors, but never accept an invalid request.
+monitor_admission() {
+    local last_ok=$SECONDS output
+    while [[ ! -e $work/stop-admission ]]; do
+        if output=$(kubectl --request-timeout=5s create --dry-run=server -f <(maintenance_manifest invalid "$fifth") 2>&1); then
+            printf 'Invalid request was admitted: %s\n' "$output" >&2
+            return 1
+        fi
+        if [[ $output == *'metadata.name must equal spec.nodeName'* ]] &&
+            kubectl --request-timeout=5s create --dry-run=server -f <(maintenance_manifest "$fifth" "$fifth") >/dev/null; then
+            last_ok=$SECONDS
+        fi
+        if (( SECONDS - last_ok >= 20 )); then
+            printf 'No successful admission probe pair for at least 20s: %s\n' "$output" >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+monitor_admission &
+admission_pid=$!
+
+node_lease="lease/node-$pdb_node"
+node_lease_uid=$(kubectl -n node-coordination get "$node_lease" -o 'jsonpath={.metadata.uid}')
+old_leader=$(leader_holder)
+kubectl -n "$ns" delete "pod/${old_leader%_*}" --wait=false
+eventually 90 leader_started "$old_leader"
+test "$(kubectl get node "$pdb_node" -o 'jsonpath={.spec.unschedulable}')" = true
+test "$(kubectl get node "$pdb_node" -o "jsonpath=$taint")" = NoSchedule
 kubectl delete poddisruptionbudget keep-workload
 kubectl wait pod/a-pdb pod/b-pdb --for=delete --timeout=30s
+
+# Roll while the held pod is still Terminating and maintenance is not Ready.
+old_leader=$(leader_holder)
+kubectl -n "$ns" rollout restart "$manager"
+kubectl -n "$ns" rollout status "$manager" --timeout=120s
+eventually 90 leader_started "$old_leader"
+test "$(kubectl -n node-coordination get "$node_lease" -o 'jsonpath={.metadata.uid}/{.spec.holderIdentity}')" = "$node_lease_uid/node-maintenance"
+touch "$work/stop-admission"
+wait "$admission_pid"
+unset admission_pid
 kubectl wait "$pdb_nm" --for=jsonpath='{.status.terminatingPods[0].name}'=z-slow --timeout=15s
 kubectl wait "$pdb_nm" --for=condition=Ready=false --timeout=10s
 kubectl patch pod/z-slow --type=merge -p '{"metadata":{"finalizers":[]}}'
@@ -278,4 +341,68 @@ for target in "${held_nodes[@]}"; do
     kubectl wait "pod/hold-$target" --for=jsonpath='{.metadata.deletionTimestamp}' --timeout=5s
     kubectl patch "pod/hold-$target" --type=merge -p '{"metadata":{"finalizers":[]}}'
 done
-echo 'NodeMaintenance smoke test passed'
+# Remove the test-only placement pin and exercise scheduling across workers.
+old_leader=$(leader_holder)
+pinned=$(kubectl -n "$ns" get pods -l "$manager_selector" -o name)
+kubectl taint node "$control_plane" node-role.kubernetes.io/control-plane=:NoSchedule
+kubectl -n "$ns" patch "$manager" --type=merge -p '{"spec":{"template":{"spec":{"nodeSelector":null}}}}'
+kubectl -n "$ns" rollout status "$manager" --timeout=120s
+for pod in $pinned; do
+    kubectl -n "$ns" wait "$pod" --for=delete --timeout=60s
+done
+kubectl -n "$ns" get pods -l "$manager_selector" -o wide
+nodes=$(kubectl -n "$ns" get pods -l "$manager_selector" -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}')
+test "$(sort -u <<< "$nodes" | wc -l)" -eq 3
+
+manager_pods=$(kubectl -n "$ns" get pods -l "$manager_selector" -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}' | sort)
+all_webhook_endpoints_ready() {
+    local endpoints
+    endpoints=$(kubectl --request-timeout=5s -n "$ns" get endpointslices \
+        -l kubernetes.io/service-name=kube-node-maintenance-webhook-service \
+        -o 'jsonpath={range .items[*].endpoints[?(@.conditions.ready==true)]}{.targetRef.name}{"\n"}{end}' | sort) || return 1
+    [[ $endpoints == "$manager_pods" ]]
+}
+eventually 30 all_webhook_endpoints_ready
+eventually 90 leader_started "$old_leader"
+old_leader=$(leader_holder)
+renew_time=$(kubectl -n "$ns" get "$leader_lease" -o 'jsonpath={.spec.renewTime}')
+lease_renewed() {
+    local current
+    current=$(kubectl --request-timeout=5s -n "$ns" get "$leader_lease" -o 'jsonpath={.spec.renewTime}') || return 1
+    [[ -n $current && $current != "$renew_time" ]]
+}
+eventually 30 lease_renewed
+for pod in $manager_pods; do
+    logs=$(kubectl -n "$ns" logs "$pod")
+    if [[ $pod == "${old_leader%_*}" ]]; then
+        grep -Eq "$worker_log" <<< "$logs"
+    elif grep -q 'Starting workers' <<< "$logs"; then
+        printf 'Standby Manager %s unexpectedly started workers\n' "$pod" >&2
+        exit 1
+    fi
+done
+
+# Let KNM evict its own leader, then finish the same maintenance on a standby.
+leader_node=$(kubectl -n "$ns" get "pod/${old_leader%_*}" -o 'jsonpath={.spec.nodeName}')
+self_nm="nm/$leader_node"
+kubectl create -f <(maintenance_manifest "$leader_node" "$leader_node")
+kubectl -n "$ns" wait "pod/${old_leader%_*}" --for=delete --timeout=90s
+eventually 90 leader_started "$old_leader"
+kubectl wait "$self_nm" --for=condition=Ready --timeout=90s
+test "$(kubectl get "$self_nm" -o 'jsonpath={.status.originalScheduling}')" = Uncordoned
+
+# Hold cleanup at the Lease-acquire step so deletion is in progress at failover.
+self_lease="lease/node-$leader_node"
+kubectl -n node-coordination patch "$self_lease" --type=merge -p '{"spec":{"holderIdentity":"e2e-cleanup-blocker"}}'
+kubectl delete "$self_nm" --wait=false
+kubectl wait "$self_nm" --for=jsonpath='{.metadata.deletionTimestamp}' --timeout=15s
+test "$(kubectl get node "$leader_node" -o "jsonpath=$taint")" = NoSchedule
+old_leader=$(leader_holder)
+kubectl -n "$ns" delete "pod/${old_leader%_*}" --wait=false
+eventually 90 leader_started "$old_leader"
+kubectl -n node-coordination patch "$self_lease" --type=merge -p '{"spec":{"holderIdentity":"node-maintenance"}}'
+kubectl wait "$self_nm" --for=delete --timeout=90s
+test "$(kubectl get node "$leader_node" -o 'jsonpath={.spec.unschedulable}')" != true
+test -z "$(kubectl get node "$leader_node" -o "jsonpath=$taint")"
+test -z "$(kubectl -n node-coordination get "$self_lease" --ignore-not-found -o name)"
+echo 'NodeMaintenance smoke and Manager HA tests passed'

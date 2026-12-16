@@ -50,6 +50,15 @@ Webhook 校验 CREATE / UPDATE 请求，不拦截 DELETE。创建时先校验 `s
 
 CR 的唯一性由 API Server 保证，而不是由 Webhook 查询其他 CR 保证：同一节点的并发创建使用同一资源名称，最多一个成功，其他请求返回 `AlreadyExists`。Finalizer 尚未清理时，删除中的 CR 仍占用该名称。
 
+### 1.1 Manager 高可用
+
+- **Controller Active-Standby**：Deployment 默认运行三个 Manager，显式启用 controller-runtime 的 Lease 选举。各实例竞争同一个 `eb164861.zjp2000.github.io` Lease，保留 15 秒有效期、10 秒续约期限和 2 秒重试间隔。正常情况下仅 Leader 启动 4 个 Reconcile worker。
+- **Webhook Active-Active**：所有实例都启动 Webhook、Metrics 和健康检查服务。就绪检查只依赖 Webhook Server 是否已启动，Standby 也可加入 Service；副本共享 TLS Secret，校验使用 APIReader 直读，不依赖 Controller Cache。
+- **故障恢复**：Manager Lease 协调 KNM 实例，节点维护 Lease 协调使用同一协议的不同维护组件。新 Leader 通过 Informer 初始 List/Watch 重新入队，从 API Server 读取 CR、Node、Pod 和 Lease 继续维护或删除清理；不迁移内存队列。节点 Lease 使用固定的 `node-maintenance` HolderIdentity，新 Leader 可识别为 KNM 已持有并按需续期，不必等待 Lease 过期。
+- **退出与滚动更新**：滚动更新允许增加一个 Pod，且不主动减少可用副本；Controller 切换期间仍可能短暂停顿。正常退出时 Manager 有 20 秒关停预算，Pod 终止宽限期为 30 秒；丢失领导权时不等待完整的关停预算。退出不主动释放 Manager Lease，由备用实例在 Lease 超时后接管，也不批量释放节点 Lease。
+- **可用性边界**：软反亲和性优先跨节点调度，但允许同节点部署。Manager 不配置 PDB；若副本集中在故障或维护节点上，或同时维护多个承载副本的节点，所有实例仍可能同时不可用。
+- **一致性边界**：两类 Lease 都不提供严格 Fencing。固定节点 Lease 持有者无法区分新旧 Leader；网络分区、进程暂停或在途请求可能造成写操作重叠。Context 取消、幂等协调和 API 并发前置条件降低风险，但不能撤销 API Server 已接受的请求。
+
 ## 2. API 与状态模型
 
 `NodeMaintenance` 是集群级资源，API 版本为 `nodemaintenance.zjp2000.github.io/v1beta1`，简称 `nm`。
@@ -241,12 +250,12 @@ PDB 拒绝和 API 限流都可能返回 HTTP 429，因此不是每条 `EvictionB
 | 命名空间 | `node-coordination`（支持 `LEASE_NAMESPACE`） |
 | 名称 | `node-<节点名>` |
 | HolderIdentity | `node-maintenance` |
-| 有效期 | 1 小时 |
+| 有效期 | 5 分钟 |
 | 申请及单次续期超时 | 10 秒 |
 | 竞争重试间隔 | 5 秒 |
-| 续期间隔 | 10 分钟 |
+| 续期间隔 | 30 秒 |
 
-LeaseManager 初始化时固定有效期。`Acquire(ctx, node)` 仅管理 Node Lease，OwnerReference 使用 Node UID。根据 HolderIdentity、RenewTime 和 LeaseDurationSeconds 判断持有关系。不存在时创建，自己持有时按需续期，其他持有者过期后尝试接管；被其他有效持有者占用时返回 `AlreadyHeldError`。申请时遇到 Lease 创建竞争（`AlreadyExists`）也不视为获得 Lease；续期时遇到该错误则取消本轮工作。只有初始化 Lease Namespace 时将 `AlreadyExists` 视为成功。
+LeaseManager 初始化时固定有效期。`Acquire(ctx, node)` 仅管理 Node Lease，OwnerReference 使用 Node UID。根据 HolderIdentity、RenewTime 和 LeaseDurationSeconds 判断持有关系。不存在时创建，自己持有时按需续期（有效期配置变化时，下次申请即更新），其他持有者过期后尝试接管；被其他有效持有者占用时返回 `AlreadyHeldError`。申请时遇到 Lease 创建竞争（`AlreadyExists`）也不视为获得 Lease；续期时遇到该错误则取消本轮工作。只有初始化 Lease Namespace 时将 `AlreadyExists` 视为成功。
 
 ### 6.2 Lease 续期与 Context 取消
 
@@ -262,7 +271,7 @@ sequenceDiagram
     par 维护操作
         R->>A: Node / Pod / Eviction（workCtx 或子 Context）
     and 续期保护
-        loop 每 10 分钟（本轮仍在运行时）
+        loop 每 30 秒（本轮仍在运行时）
             G->>L: Acquire(ctx, node)
             alt 续期失败
                 G->>G: 记录错误并 cancel(workCtx)
@@ -286,7 +295,7 @@ sequenceDiagram
 
 退出维护时，在完成必要的节点清理并停止续期后调用 `Release(ctx, nodeName)`，即使同名 Node 已不存在也能检查 Lease。Lease 不存在、没有持有者或属于其他控制器时，不删除也不接管，即使它已过期。属于 KNM 时使用 UID 和 ResourceVersion 前置条件删除，防止读取后 Lease 被替换或接管时误删；冲突时保留 Finalizer 并重试。
 
-Lease 使用固定的 `node-maintenance` HolderIdentity，不区分 CR UID。此模型依赖同节点单一维护请求、其他控制器不复用该身份，以及多副本 KNM 通过 Leader Election 保持单活。
+Lease 使用固定的 `node-maintenance` HolderIdentity，不区分 CR UID 或 Manager 实例。此模型依赖同节点单一维护请求、其他控制器不复用该身份，以及 KNM 正常情况下由 Leader 协调。
 
 ## 7. 一致性与设计权衡
 
@@ -312,6 +321,6 @@ Lease 使用固定的 `node-maintenance` HolderIdentity，不区分 CR UID。此
 | --- | --- |
 | 单元测试 | Predicate、事件映射、驱逐结果、Status、Lease 与 Context 取消 |
 | envtest | API Server / etcd 环境中的准入与并发创建唯一性、Watch、Binding、节点漂移、状态更新及删除流程 |
-| kind E2E | 真实集群中的维护生命周期、PDB 阻塞与恢复、Pod 驱逐豁免、准入校验与节点恢复 |
+| kind E2E | 真实集群中的维护生命周期、PDB 阻塞与恢复、Pod 驱逐豁免、准入校验与节点恢复，以及 Manager 副本分布、滚动更新、Leader 自驱逐和维护/删除故障恢复 |
 
 测试入口：`make test`、`make test-e2e`。相关代码见 [internal/controller](internal/controller)、[internal/webhook/v1beta1](internal/webhook/v1beta1) 和 [test/e2e](test/e2e)。envtest 不包含真实 kubelet 和 scheduler；现有测试不构成生产级可用性或性能认证。

@@ -205,8 +205,8 @@ func needUpdateOwnedLease(lease *coordv1.Lease, currentTime metav1.MicroTime, re
 
 	deadline := currentTime.Add(requestedLeaseDuration)
 
-	// about to expire, update the lease but not the acquired time (second value)
-	return dueTime.Before(deadline), false
+	// Renew without changing the acquire time, including when the configured duration changes.
+	return *lease.Spec.LeaseDurationSeconds != int32(requestedLeaseDuration.Seconds()) || dueTime.Before(deadline), false
 }
 
 func isValidLease(lease *coordv1.Lease, currentTime time.Time) bool {

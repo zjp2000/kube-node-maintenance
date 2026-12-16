@@ -14,6 +14,7 @@
 - **节点级 Lease 协调**：通过 Lease 协调节点维护操作，续期失败时取消本轮工作。
 - **维护状态恢复**：修改节点前持久化原始调度状态，通过 Finalizer 在 CR 删除前完成节点清理。
 - **状态可观测性**：通过 Ready Condition、待驱逐 Pod 清单和 Kubernetes Events 展示维护进度与异常。
+- **Manager 高可用**：默认三个副本，优先分布在不同节点；Controller 通过内置 Leader Election 自动接管，所有就绪副本均提供 Webhook 服务。
 
 技术栈：Go、Kubebuilder、controller-runtime、client-go、kubectl drain、Kustomize。
 
@@ -162,7 +163,7 @@ make test                # 单元测试与 envtest
 make test-e2e            # 独立 kind 集群端到端测试
 ```
 
-E2E 测试覆盖慢终止、PDB 阻塞与恢复、多节点进度、维护取消、重启恢复、Pod 驱逐豁免与准入校验，需要 Docker、kind、kubectl 和 curl。
+E2E 测试覆盖慢终止、PDB 阻塞与恢复、多节点进度、维护取消、Pod 驱逐豁免与准入校验，以及多副本选举、Leader 故障切换、滚动更新和 Manager 自身节点维护，需要 Docker、kind、kubectl 和 curl。
 
 ## 配置与使用限制
 
