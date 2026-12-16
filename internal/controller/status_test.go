@@ -92,9 +92,11 @@ func TestObservationRequiresConfirmedDrainAndLease(t *testing.T) {
 	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("old-pod")))
 	g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
 
+	nm.Status.BlockedEvictions = testPodRefs("old-pod")
 	applyMaintenanceObservation(nm, DrainResult{Started: true, Completed: true}, nil)
 	expectReady(g, nm, metav1.ConditionUnknown, reasonDrainError)
 	g.Expect(nm.Status.PendingEvictions).To(Equal(testPodRefs("old-pod")))
+	g.Expect(nm.Status.BlockedEvictions).To(BeEmpty(), "no blocks observed this round")
 }
 
 func TestPendingEvictionsSortsPodReferences(t *testing.T) {
@@ -283,9 +285,9 @@ func TestReconcileResumesFromPersistedSnapshot(t *testing.T) {
 	g.Expect(nm.Status.OriginalScheduling).To(Equal(v1beta1.SchedulingUncordoned))
 
 	phase = 1
-	// Keep the API state, not the in-memory schedule.
+	// Restart with the persisted API state.
 	restarted := &NodeMaintenanceReconciler{Client: r.Client, APIReader: r.APIReader, MgrConfig: r.MgrConfig,
-		LeaseManager: r.LeaseManager, Recorder: r.Recorder, DrainBatchSize: r.DrainBatchSize}
+		LeaseManager: r.LeaseManager, Recorder: r.Recorder}
 	_, err = restarted.Reconcile(cordonCtx, req)
 	g.Expect(err).To(MatchError(context.Canceled))
 	g.Expect(patches).To(Equal(2))

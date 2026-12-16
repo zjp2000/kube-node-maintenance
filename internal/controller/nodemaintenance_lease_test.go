@@ -149,7 +149,7 @@ func TestReconcileSkipsFinalStatusWhenCanceled(t *testing.T) {
 
 	// Restart after acquisition but before the snapshot write, and process deletion.
 	g.Expect(r.Delete(t.Context(), nm)).To(Succeed())
-	restarted := NodeMaintenanceReconciler{Client: r.Client, APIReader: r.APIReader, Recorder: r.Recorder, DrainBatchSize: r.DrainBatchSize}
+	restarted := NodeMaintenanceReconciler{Client: r.Client, APIReader: r.APIReader, Recorder: r.Recorder}
 	restarted.LeaseManager = fakeLeaseManager{
 		request: rejectLeaseRequest(t),
 		get: func(ctx context.Context, _ client.Object) (*coordv1.Lease, error) {
@@ -476,7 +476,6 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 						return cl.Patch(ctx, obj, patch, opts...)
 					},
 				}, nm, node)
-				r.DrainBatchSize = 5
 				base := r.MgrConfig.Transport
 				firstPass := true
 				server.evict = func(*http.Request, string) error { return nil }
@@ -508,7 +507,11 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 					g.Expect(evictions.Load()).To(BeZero())
 					g.Expect(server.lists.Load()).To(BeZero())
 				} else {
-					g.Expect(evictions.Load()).To(Equal(int32(5)), "no more dispatch after lease loss")
+					want := 7 // All requests returned before the final list was canceled.
+					if block == "eviction" {
+						want = DefaultEvictionConcurrency
+					}
+					g.Expect(evictions.Load()).To(Equal(int32(want)), "no more dispatch after lease loss")
 					g.Expect(server.lists.Load()).To(Equal(int32(1)), "no additional list after lease loss")
 				}
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
@@ -519,23 +522,10 @@ func TestReconcileResumesAfterRenewalFailure(t *testing.T) {
 
 				firstPass, server.evict = false, nil
 				evictions.Store(0)
-				time.Sleep(DefaultEvictionRetryDelay)
-				result, err = r.Reconcile(ctx, req)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(result.RequeueAfter).To(Equal(DrainBatchRequeueInterval))
-				g.Expect(requests).To(Equal(4), "recovery must acquire again")
-				g.Expect(evictions.Load()).To(Equal(int32(5)))
-				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-				if block == "eviction" {
-					expectReady(g, nm, metav1.ConditionFalse, reasonDrainError)
-				} else {
-					expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
-				}
-				g.Expect(nm.Status.PendingEvictions).To(HaveLen(2))
-
 				result, err = r.Reconcile(ctx, req)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(result.RequeueAfter).To(Equal(maintenanceCheckInterval))
+				g.Expect(requests).To(Equal(4), "recovery must acquire again")
 				g.Expect(evictions.Load()).To(Equal(int32(7)))
 				g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
 				expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
@@ -652,8 +642,7 @@ func newLeaseTestReconciler(t *testing.T, lm lease.Manager, funcs interceptor.Fu
 	})
 	return &NodeMaintenanceReconciler{
 		Client: cl, APIReader: cl, LeaseManager: lm, Recorder: record.NewFakeRecorder(10),
-		MgrConfig:      &rest.Config{Host: "https://test", QPS: -1, Transport: transport},
-		DrainBatchSize: DefaultDrainBatchSize,
+		MgrConfig: &rest.Config{Host: "https://test", QPS: -1, Transport: transport},
 	}
 }
 

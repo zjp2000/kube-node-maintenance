@@ -54,8 +54,6 @@ for deployment in cert-manager cert-manager-cainjector cert-manager-webhook; do
     kubectl -n cert-manager rollout status "deployment/$deployment" --timeout=240s
 done
 cp -R config "$work/config"
-# Fit the PDB fairness scenario into three pods.
-sed -i '/- --leader-elect/a\          - --drain-batch-size=2' "$work/config/manager/manager.yaml"
 (cd "$work/config/manager" && "$kustomize" edit set image "controller=$image")
 "$kustomize" build "$work/config/default" | kubectl apply -f -
 kubectl -n "$ns" rollout status "$manager" --timeout=120s
@@ -179,13 +177,13 @@ run_direct_pod late-direct "$worker"
 kubectl wait pod/late-direct --for=delete --timeout=10s
 ready 10s
 
-# The first batch on worker2 is blocked by a real PDB; the later slow pod
-# must still reach deletion before the PDB is removed.
+# A real PDB on worker2 must not prevent eviction of the ordinary or slow pod.
 pdb_node="$cluster-worker2"
 pdb_nm="nm/$pdb_node"
 kubectl create poddisruptionbudget keep-workload --selector=app=pdb-workload --min-available=2
 run_direct_pod a-pdb "$pdb_node" --labels=app=pdb-workload
 run_direct_pod b-pdb "$pdb_node" --labels=app=pdb-workload
+run_direct_pod ordinary "$pdb_node"
 kubectl create -f - <<YAML
 apiVersion: v1
 kind: Pod
@@ -204,9 +202,12 @@ spec:
           exec:
             command: [sleep, "15"]
 YAML
-kubectl wait pod/a-pdb pod/b-pdb pod/z-slow --for=condition=Ready --timeout=60s
+kubectl wait pod/a-pdb pod/b-pdb pod/ordinary pod/z-slow --for=condition=Ready --timeout=60s
 kubectl wait poddisruptionbudget/keep-workload --for=jsonpath='{.status.currentHealthy}'=2 --timeout=60s
 kubectl create -f <(maintenance_manifest "$pdb_node" "$pdb_node")
+kubectl wait "node/$pdb_node" --for=jsonpath='{.spec.unschedulable}'=true --timeout=10s
+kubectl wait "node/$pdb_node" --for="jsonpath=$taint=NoSchedule" --timeout=10s
+kubectl wait pod/ordinary --for=delete --timeout=30s
 kubectl wait "$pdb_nm" --for=jsonpath='{.status.blockedEvictions[0].name}'=a-pdb --timeout=30s
 test "$(kubectl get "$pdb_nm" -o 'jsonpath={.status.blockedEvictions[*].name}')" = 'a-pdb b-pdb'
 test -z "$(kubectl get pod a-pdb b-pdb -o 'jsonpath={.items[*].metadata.deletionTimestamp}')"
@@ -225,6 +226,8 @@ kubectl patch pod/z-slow --type=merge -p '{"metadata":{"finalizers":[]}}'
 kubectl wait pod/z-slow --for=delete --timeout=45s
 kubectl wait "$pdb_nm" --for=condition=Ready --timeout=10s
 kubectl delete "$pdb_nm" --timeout=30s
+test "$(kubectl get node "$pdb_node" -o 'jsonpath={.spec.unschedulable}')" != true
+test -z "$(kubectl get node "$pdb_node" -o "jsonpath=$taint")"
 
 test "$(kubectl get "$mirror" -o 'jsonpath={.metadata.uid}')" = "$mirror_uid"
 test "$(kubectl get pod -l app=maintenance-daemon -o 'jsonpath={.items[0].metadata.uid}')" = "$daemon_uid"

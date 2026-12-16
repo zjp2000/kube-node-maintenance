@@ -18,7 +18,6 @@ package main
 
 import (
 	"crypto/tls"
-	"errors"
 	"flag"
 	"os"
 
@@ -66,7 +65,6 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var drainBatchSize int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -86,8 +84,6 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.IntVar(&drainBatchSize, "drain-batch-size", controller.DefaultDrainBatchSize,
-		"Maximum number of Pod eviction attempts per maintenance reconcile.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -95,13 +91,6 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
-
-	if drainBatchSize <= 0 {
-		setupLog.Error(errors.New("drain-batch-size must be greater than 0"), "Invalid drain configuration",
-			"drain-batch-size", drainBatchSize)
-		os.Exit(1)
-	}
-	setupLog.Info("Drain configuration", "batchSize", drainBatchSize)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -208,13 +197,12 @@ func main() {
 	}
 
 	if err := (&controller.NodeMaintenanceReconciler{
-		Client:         mgr.GetClient(),
-		APIReader:      mgr.GetAPIReader(),
-		Scheme:         mgr.GetScheme(),
-		MgrConfig:      mgr.GetConfig(),
-		LeaseManager:   leaseManager,
-		Recorder:       mgr.GetEventRecorderFor("NodeMaintenance"),
-		DrainBatchSize: drainBatchSize,
+		Client:       mgr.GetClient(),
+		APIReader:    mgr.GetAPIReader(),
+		Scheme:       mgr.GetScheme(),
+		MgrConfig:    mgr.GetConfig(),
+		LeaseManager: leaseManager,
+		Recorder:     mgr.GetEventRecorderFor("NodeMaintenance"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "nodemaintenance")
 		os.Exit(1)

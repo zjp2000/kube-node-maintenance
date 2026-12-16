@@ -422,7 +422,7 @@ var _ = DescribeTable("Finalizer persistence gates Lease acquisition", func(mode
 	Expect(err).NotTo(HaveOccurred())
 	patches, requests := 0, 0
 	before := nm.DeepCopy()
-	reconciler := NodeMaintenanceReconciler{APIReader: r.APIReader, Recorder: r.Recorder, DrainBatchSize: r.DrainBatchSize}
+	reconciler := NodeMaintenanceReconciler{APIReader: r.APIReader, Recorder: r.Recorder}
 	reconciler.Client = interceptor.NewClient(cl, interceptor.Funcs{
 		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			patches++

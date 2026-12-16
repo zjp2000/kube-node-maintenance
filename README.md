@@ -10,7 +10,7 @@
 
 - **声明式节点维护**：创建 CR 开始维护，删除 CR 退出维护；支持幂等协调、失败重试与控制器重启后的恢复。
 - **事件驱动的持续维护**：监听 Pod 和 Node 变化，发现新进入维护节点的 Pod、修复调度状态漂移，并通过周期性检查兜底。
-- **分批 Pod 驱逐**：复用 kubectl drain，通过 Eviction API 遵守 PodDisruptionBudget（PDB）约束，不降级为直接删除 Pod。
+- **无状态异步 Pod 驱逐**：复用 kubectl drain，通过 Eviction API 遵守 PodDisruptionBudget（PDB）约束，不降级为直接删除 Pod。
 - **节点级 Lease 协调**：通过 Lease 协调节点维护操作，续期失败时取消本轮工作。
 - **维护状态恢复**：修改节点前持久化原始调度状态，通过 Finalizer 在 CR 删除前完成节点清理。
 - **状态可观测性**：通过 Ready Condition、待驱逐 Pod 清单和 Kubernetes Events 展示维护进度与异常。
@@ -128,11 +128,11 @@ kubectl get pods -A --field-selector spec.nodeName=maintenance-worker
 
 Status 中的 Pod 引用包括 namespace、name 和 UID：
 
-- `pendingEvictions`：尚未进入删除流程的驱逐目标。
-- `terminatingPods`：已开始删除、但仍存在的驱逐目标；不重复请求驱逐。
-- `blockedEvictions`：待驱逐 Pod 中最近一次 Eviction 被 API 明确拒绝的对象，例如 PDB 或 API 限流。这不代表限制一定仍存在。
+- `pendingEvictions`：最近可信清单中尚未进入删除流程的驱逐目标。
+- `terminatingPods`：最近可信清单中已开始删除、但仍存在的驱逐目标；不重复请求驱逐。
+- `blockedEvictions`：本轮 Eviction 被 API 拒绝、且仍在待驱逐清单中的 Pod，例如受 PDB 或 API 限流影响的对象。未列出某个 Pod 不代表它已解除阻塞，也可能是本轮没有尝试。
 
-控制器只提交有界批次的 Eviction 请求，不同步等待 Pod 删除。Pod Watch 和定时复查负责确认结果；重启后重新读取集群状态，无须恢复后台任务。
+KNM 使用无状态、有限并发的异步驱逐机制。每次 Reconcile 根据 API Server 中的实际 Pod 状态，对尚未进入终止状态的目标 Pod 发送 Eviction 请求。请求返回后不等待 Pod 彻底删除，而是通过 Pod Watch 和周期性 Reconcile 观察删除结果，持续推进节点维护流程。驱逐过程受到并发数量、单个请求超时和单轮时间预算的限制，不维护跨 Reconcile 的驱逐调度状态。
 
 Ready=True 不是维护生命周期的终点，也不代表节点上没有任何 Pod。执行检修或重启前仍需核验节点及工作负载状态。
 
@@ -155,19 +155,15 @@ make test                # 单元测试与 envtest
 make test-e2e            # 独立 kind 集群端到端测试
 ```
 
-E2E 测试覆盖慢终止、PDB、公平调度、多节点进度、维护取消、重启恢复、Pod 驱逐豁免与准入校验，需要 Docker、kind、kubectl 和 curl。
+E2E 测试覆盖慢终止、PDB 阻塞与恢复、多节点进度、维护取消、重启恢复、Pod 驱逐豁免与准入校验，需要 Docker、kind、kubectl 和 curl。
 
 ## 配置与使用限制
 
-每个活跃的 `NodeMaintenance` controller 固定使用 4 个 worker，不同维护请求可以并行协调，同一个请求仍串行。worker 数不限制同时处于维护状态的节点数，请按工作负载可用性安排维护批次。
+每个活跃的 `NodeMaintenance` controller 固定使用 4 个 worker，不同维护请求可以并行协调，同一个请求仍串行。worker 数不限制同时处于维护状态的节点数，请按工作负载可用性安排维护。
 
-| Parameter | Default | Description |
-| --- | ---: | --- |
-| `--drain-batch-size` | 20 | Maximum number of Pod eviction attempts per maintenance reconcile. Must be greater than zero. |
+每轮驱逐最多并发 5 个 Eviction 请求，单请求超时为 5 秒，单轮预算为 15 秒。并发上限不是整个 Operator 的全局上限，也不限制同时处于 Terminating 状态的 Pod 数量。预算不足时不保证 Pod 公平获得驱逐机会。
 
-自定义时，在 [`config/manager/manager.yaml`](config/manager/manager.yaml) 的 `manager` 容器 `args` 列表中追加 `--drain-batch-size=30`（示例），保留其他参数。此设置对整个 Operator 生效，修改后需要重启 Operator（更新 Deployment 会触发滚动重启）。
-
-默认每轮最多尝试驱逐 20 个 Pod，最多同时发送 5 个请求。轮转调度跳过冷却中的 Pod，避免被拒绝的对象一直占据批次。批次不限制已经进入终止流程的 Pod 总数，也不改变 PDB、Pod 优雅终止或 Lease 生命周期。
+仍有 Pending Pod、Pod List 失败或派发前置检查失败时，5 秒后重新入队；只剩 Terminating Pod 时为 10 秒；已排空时为 60 秒。Pod Watch 可以提前触发协调和重试，这些间隔不是最小重试间隔。
 
 - 节点维护 Lease 默认位于 `node-coordination` 命名空间，可通过 `LEASE_NAMESPACE` 修改。协作组件必须使用一致的协调协议和命名空间。
 - Cordon 与 `NoSchedule` 污点不是强制隔离机制；直接绑定或容忍污点的 Pod 仍可能进入节点，后续由控制器通过 Eviction API 处理，PDB 可能阻止驱逐。
@@ -186,10 +182,10 @@ E2E 测试覆盖慢终止、PDB、公平调度、多节点进度、维护取消�
 
 ## 架构设计
 
-核心组件、事件驱动机制、状态模型、分批驱逐、Lease 协调及一致性边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+核心组件、事件驱动机制、状态模型、无状态异步驱逐、Lease 协调及一致性边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 项目来源与许可证
 
-项目参考并复用了 [medik8s/node-maintenance-operator](https://github.com/medik8s/node-maintenance-operator) 的相关实现，在持续协调、分批驱逐、Lease 续期保护及状态模型等方面进行了调整。
+项目参考并复用了 [medik8s/node-maintenance-operator](https://github.com/medik8s/node-maintenance-operator) 的相关实现，在持续协调、异步驱逐、Lease 续期保护及状态模型等方面进行了调整。
 
 采用 [Apache License 2.0](LICENSE)，保留相关源文件中的上游版权声明。

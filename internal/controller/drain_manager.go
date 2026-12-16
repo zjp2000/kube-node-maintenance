@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -14,36 +13,34 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/kubectl/pkg/drain"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
-	DefaultDrainBatchSize           = 20
-	DefaultEvictionConcurrency      = 5
-	DefaultEvictionRequestTimeout   = 5 * time.Second
-	DefaultDrainRoundTimeout        = 15 * time.Second
-	DefaultEvictionRetryDelay       = 5 * time.Second
-	DrainBatchRequeueInterval       = time.Second
+	DefaultEvictionConcurrency    = 5
+	DefaultEvictionRequestTimeout = 5 * time.Second
+	DefaultDrainRoundTimeout      = 15 * time.Second
+
+	DrainPendingRequeueInterval     = 5 * time.Second
 	DrainErrorRequeueInterval       = 5 * time.Second
 	DrainTerminatingRequeueInterval = 10 * time.Second
 )
 
 // DrainConfig controls one round, not the lifetime of a maintenance request.
 type DrainConfig struct {
-	BatchSize              int
 	EvictionConcurrency    int
 	EvictionRequestTimeout time.Duration
 	RoundTimeout           time.Duration
-	EvictionRetryDelay     time.Duration
 }
 
-func defaultDrainConfig(batchSize int) DrainConfig {
+func defaultDrainConfig() DrainConfig {
 	return DrainConfig{
-		BatchSize: batchSize, EvictionConcurrency: DefaultEvictionConcurrency,
-		EvictionRequestTimeout: DefaultEvictionRequestTimeout, RoundTimeout: DefaultDrainRoundTimeout,
-		EvictionRetryDelay: DefaultEvictionRetryDelay,
+		EvictionConcurrency:    DefaultEvictionConcurrency,
+		EvictionRequestTimeout: DefaultEvictionRequestTimeout,
+		RoundTimeout:           DefaultDrainRoundTimeout,
 	}
 }
 
@@ -59,15 +56,12 @@ type DrainResult struct {
 	HasInventory, InventoryKnown bool
 	Completed, BudgetExhausted   bool
 	Attempted, Accepted          int
-	HasEligiblePending           bool
-	NextRetryAt                  time.Time
 	InventoryErr, DispatchErr    error
 	AttemptErr, BlockedErr       error
 }
 
 func NewDrainManager(client kubernetes.Interface, config DrainConfig) (*DrainManager, error) {
-	if config.BatchSize <= 0 || config.EvictionConcurrency <= 0 || config.EvictionRequestTimeout <= 0 ||
-		config.RoundTimeout <= 0 || config.EvictionRetryDelay <= 0 {
+	if config.EvictionConcurrency <= 0 || config.EvictionRequestTimeout <= 0 || config.RoundTimeout <= 0 {
 		return nil, fmt.Errorf("all drain limits and durations must be positive: %+v", config)
 	}
 	return &DrainManager{client: client, config: config}, nil
@@ -97,7 +91,7 @@ func (m *DrainManager) ListPodsForDeletion(ctx context.Context, nodeName string)
 	return list, nil
 }
 
-func (m *DrainManager) observePods(ctx context.Context, nodeName string, schedule *drainSchedule, result *DrainResult) {
+func (m *DrainManager) observePods(ctx context.Context, nodeName string, result *DrainResult) {
 	list, err := m.ListPodsForDeletion(ctx, nodeName)
 	result.InventoryKnown = err == nil
 	result.InventoryErr = err
@@ -106,7 +100,6 @@ func (m *DrainManager) observePods(ctx context.Context, nodeName string, schedul
 		return
 	}
 	pods := list.Pods()
-	slices.SortFunc(pods, func(a, b corev1.Pod) int { return podKeyFor(a).compare(podKeyFor(b)) })
 	result.HasInventory = true
 	result.Completed = len(pods) == 0
 	result.PendingPods, result.TerminatingPods = nil, nil
@@ -117,34 +110,12 @@ func (m *DrainManager) observePods(ctx context.Context, nodeName string, schedul
 			result.TerminatingPods = append(result.TerminatingPods, pod)
 		}
 	}
-	schedule.prune(result.PendingPods)
-	result.observeAttempts(schedule, time.Now())
-}
-
-func (r *DrainResult) observeAttempts(schedule *drainSchedule, now time.Time) {
-	r.BlockedPods, r.BlockedErr, r.AttemptErr = nil, nil, nil
-	r.NextRetryAt, r.HasEligiblePending = time.Time{}, false
-	for _, pod := range r.PendingPods {
-		attempt := schedule.attempts[podKeyFor(pod)]
-		switch {
-		case !attempt.next.After(now):
-			r.HasEligiblePending = true
-		case r.NextRetryAt.IsZero() || attempt.next.Before(r.NextRetryAt):
-			r.NextRetryAt = attempt.next
-		}
-		if attempt.blocked {
-			r.BlockedPods = append(r.BlockedPods, pod)
-			r.BlockedErr = cmp.Or(r.BlockedErr, attempt.err)
-		} else {
-			r.AttemptErr = cmp.Or(r.AttemptErr, attempt.err)
-		}
-	}
 }
 
 var errMaintenanceInactive = errors.New("maintenance request is no longer active")
 
-// DrainOnce sends at most one bounded batch and never waits for pod deletion.
-func (m *DrainManager) DrainOnce(ctx context.Context, nodeName string, schedule *drainSchedule,
+// DrainOnce submits evictions with bounded concurrency and never waits for pod deletion.
+func (m *DrainManager) DrainOnce(ctx context.Context, nodeName string,
 	onTargets func(context.Context, DrainResult) error, beforeDispatch func(context.Context) error,
 ) (DrainResult, error) {
 	roundCtx, cancel := context.WithTimeout(ctx, m.config.RoundTimeout)
@@ -155,7 +126,7 @@ func (m *DrainManager) DrainOnce(ctx context.Context, nodeName string, schedule 
 	defer stopDispatch()
 
 	result := DrainResult{Started: true}
-	m.observePods(dispatchCtx, nodeName, schedule, &result)
+	m.observePods(dispatchCtx, nodeName, &result)
 	if !result.InventoryKnown || result.Completed {
 		result.BudgetExhausted = errors.Is(dispatchCtx.Err(), context.DeadlineExceeded)
 		return result, ctx.Err()
@@ -165,40 +136,67 @@ func (m *DrainManager) DrainOnce(ctx context.Context, nodeName string, schedule 
 			return result, err
 		}
 	}
-	candidates := schedule.selectPods(result.PendingPods, time.Now(), m.config.BatchSize)
-	if len(candidates) > 0 && dispatchCtx.Err() == nil {
+	var attempts []evictionResult
+	if len(result.PendingPods) > 0 && dispatchCtx.Err() == nil {
 		if beforeDispatch != nil {
 			if err := beforeDispatch(dispatchCtx); err != nil {
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
 				if errors.Is(err, errMaintenanceInactive) {
 					return result, err
 				}
-				if dispatchCtx.Err() == nil {
-					result.DispatchErr = fmt.Errorf("verify active maintenance before eviction: %w", err)
-					return result, nil
-				}
+				result.DispatchErr = fmt.Errorf("verify active maintenance before eviction: %w", err)
 			}
 		}
-		m.dispatch(dispatchCtx, candidates, schedule, &result)
+		if result.DispatchErr == nil {
+			attempts = m.dispatch(dispatchCtx, result.PendingPods)
+		}
 	}
 	result.BudgetExhausted = errors.Is(dispatchCtx.Err(), context.DeadlineExceeded)
-	if result.Attempted > 0 {
-		if err := ctx.Err(); err != nil {
-			result.InventoryKnown, result.InventoryErr = false, err
-		} else {
-			m.observePods(roundCtx, nodeName, schedule, &result)
-		}
-		if !result.InventoryKnown {
-			result.observeAttempts(schedule, time.Now()) // Retain the last trusted inventory.
-		}
+	if len(attempts) > 0 {
+		m.observePods(roundCtx, nodeName, &result)
+		result.summarizeAttempts(attempts)
 		result.BudgetExhausted = result.BudgetExhausted || errors.Is(roundCtx.Err(), context.DeadlineExceeded)
 	}
 	return result, ctx.Err()
 }
 
-func (m *DrainManager) dispatch(ctx context.Context, pods []corev1.Pod, schedule *drainSchedule, result *DrainResult) {
+type evictionResult struct {
+	Pod     corev1.Pod
+	Err     error
+	Blocked bool
+}
+
+func (r *DrainResult) summarizeAttempts(attempts []evictionResult) {
+	// If the refresh failed, PendingPods still holds the last trusted inventory.
+	pending := make(map[types.UID]struct{}, len(r.PendingPods))
+	for _, pod := range r.PendingPods {
+		pending[pod.UID] = struct{}{}
+	}
+	r.Attempted = len(attempts)
+	for _, attempt := range attempts {
+		if attempt.Err == nil {
+			r.Accepted++
+			continue
+		}
+		if _, stillPending := pending[attempt.Pod.UID]; !stillPending {
+			continue
+		}
+		if attempt.Blocked {
+			r.BlockedPods = append(r.BlockedPods, attempt.Pod)
+			r.BlockedErr = cmp.Or(r.BlockedErr, attempt.Err)
+		} else {
+			r.AttemptErr = cmp.Or(r.AttemptErr, attempt.Err)
+		}
+	}
+}
+
+func (m *DrainManager) dispatch(ctx context.Context, pods []corev1.Pod) []evictionResult {
 	slots := make(chan struct{}, min(len(pods), m.config.EvictionConcurrency))
-	attempts := make([]podAttempt, len(pods))
+	attempts := make([]evictionResult, len(pods))
 	var requests sync.WaitGroup
+	attempted := 0
 dispatch:
 	for i := range pods {
 		select {
@@ -207,9 +205,10 @@ dispatch:
 			break dispatch
 		}
 		if ctx.Err() != nil {
+			<-slots
 			break
 		}
-		result.Attempted++
+		attempted++
 		requests.Go(func() {
 			defer func() { <-slots }()
 			requestCtx, cancel := context.WithTimeout(ctx, m.config.EvictionRequestTimeout)
@@ -218,46 +217,30 @@ dispatch:
 		})
 	}
 	requests.Wait()
-	for i, attempt := range attempts[:result.Attempted] {
-		key := podKeyFor(pods[i])
-		schedule.cursor = key
-		schedule.attempts[key] = attempt
-		if attempt.err == nil {
-			result.Accepted++
-		}
-	}
+	return attempts[:attempted]
 }
 
-func (m *DrainManager) evictPod(ctx context.Context, pod corev1.Pod) podAttempt {
-	var retryAfter time.Time
-	ctx = context.WithValue(ctx, evictionRetryAfterKey{}, &retryAfter)
+func (m *DrainManager) evictPod(ctx context.Context, pod corev1.Pod) evictionResult {
 	uid := pod.UID
 	err := m.client.PolicyV1().Evictions(pod.Namespace).Evict(ctx, &policyv1.Eviction{
 		ObjectMeta:    metav1.ObjectMeta{Namespace: pod.Namespace, Name: pod.Name},
 		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}},
 	})
-	delay := m.config.EvictionRetryDelay
-	if seconds, ok := apierrors.SuggestsClientDelay(err); ok {
-		delay = max(delay, time.Duration(seconds)*time.Second)
-	}
-	attempt := podAttempt{err: err, next: time.Now().Add(delay)}
-	if retryAfter.After(attempt.next) {
-		attempt.next = retryAfter
-	}
+	result := evictionResult{Pod: pod}
 	logger := log.FromContext(ctx).V(1).WithValues("node", pod.Spec.NodeName, "pod", pod.Namespace+"/"+pod.Name, "podUID", uid)
 	if err == nil {
 		logger.Info("Eviction request accepted")
-		return attempt
+		return result
 	}
 	var status apierrors.APIStatus
 	if errors.As(err, &status) {
 		code := status.Status().Code
-		attempt.blocked = code >= 400 && code < 500 && code != http.StatusNotFound && code != http.StatusRequestTimeout
+		result.Blocked = code >= 400 && code < 500 && code != http.StatusNotFound && code != http.StatusRequestTimeout
 	}
 	if apierrors.IsNotFound(err) {
-		attempt.err = fmt.Errorf("policy/v1 Eviction returned NotFound (pod or eviction subresource unavailable): %w", err)
+		err = fmt.Errorf("policy/v1 Eviction returned NotFound (pod or eviction subresource unavailable): %w", err)
 	}
-	attempt.err = fmt.Errorf("evict pod %s/%s (%s): %w", pod.Namespace, pod.Name, apierrors.ReasonForError(err), attempt.err)
-	logger.Info("Eviction request failed", "error", attempt.err)
-	return attempt
+	result.Err = fmt.Errorf("evict pod %s/%s (%s): %w", pod.Namespace, pod.Name, apierrors.ReasonForError(err), err)
+	logger.Info("Eviction request failed", "error", result.Err)
+	return result
 }

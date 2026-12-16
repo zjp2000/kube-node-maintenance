@@ -34,9 +34,9 @@ var drainPodsResource = schema.GroupResource{Resource: "pods"}
 func TestDrainConfig(t *testing.T) {
 	g := NewWithT(t)
 	for _, invalid := range []DrainConfig{
-		{0, 5, time.Second, time.Second, time.Second}, {5, -1, time.Second, time.Second, time.Second},
-		{5, 5, 0, time.Second, time.Second}, {5, 5, time.Second, -time.Second, time.Second},
-		{5, 5, time.Second, time.Second, 0},
+		{0, time.Second, time.Second},
+		{5, -time.Second, time.Second},
+		{5, time.Second, 0},
 	} {
 		_, err := NewDrainManager(fake.NewSimpleClientset(), invalid)
 		g.Expect(err).To(HaveOccurred(), "%+v", invalid)
@@ -47,8 +47,7 @@ func TestDrainObservesBeforeCompleting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)
 		server := newDrainTestServer(drainTestPods(drainTestNode, 2)...)
-		manager := newTestDrainManager(t, server.roundTrip, defaultDrainConfig(1))
-		schedule := newTestSchedule()
+		manager := newTestDrainManager(t, server.roundTrip, defaultDrainConfig())
 		server.evict = func(req *http.Request, name string) error {
 			var eviction policyv1.Eviction
 			if err := json.NewDecoder(req.Body).Decode(&eviction); err != nil {
@@ -62,7 +61,7 @@ func TestDrainObservesBeforeCompleting(t *testing.T) {
 			return nil // accepted; deletion isn't visible yet
 		}
 		run := func() DrainResult {
-			r, err := manager.DrainOnce(t.Context(), drainTestNode, &schedule, nil, nil)
+			r, err := manager.DrainOnce(t.Context(), drainTestNode, nil, nil)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(r.InventoryKnown).To(BeTrue(), "%+v", r)
 			return r
@@ -70,18 +69,26 @@ func TestDrainObservesBeforeCompleting(t *testing.T) {
 		start := time.Now()
 		r := run()
 		g.Expect(r.Completed).To(BeFalse())
-		g.Expect(r.Attempted).To(Equal(1))
-		g.Expect(r.Accepted).To(Equal(1))
-		g.Expect(podNames(r.PendingPods)).To(Equal([]string{"pod-00", "pod-01"}))
-		pod, err := server.pods.CoreV1().Pods(testNamespace).Get(t.Context(), "pod-00", metav1.GetOptions{})
-		g.Expect(err).NotTo(HaveOccurred())
-		pod.DeletionTimestamp = ptr.To(metav1.NewTime(time.Now().Add(-24 * time.Hour)))
-		pod.Status.Phase = corev1.PodFailed
-		_, err = server.pods.CoreV1().Pods(testNamespace).Update(t.Context(), pod, metav1.UpdateOptions{})
-		g.Expect(err).NotTo(HaveOccurred())
-		server.evict = nil // the next pod disappears immediately
+		g.Expect(r.Attempted).To(Equal(2))
+		g.Expect(r.Accepted).To(Equal(2))
+		g.Expect(podNames(r.PendingPods)).To(ConsistOf("pod-00", "pod-01"))
+
+		server.evict = func(req *http.Request, name string) error {
+			if name == "pod-01" {
+				return server.removePod(req.Context(), name)
+			}
+			pods := server.pods.CoreV1().Pods(testNamespace)
+			pod, err := pods.Get(req.Context(), name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			pod.DeletionTimestamp = ptr.To(metav1.NewTime(time.Now().Add(-24 * time.Hour)))
+			pod.Status.Phase = corev1.PodFailed
+			_, err = pods.Update(req.Context(), pod, metav1.UpdateOptions{})
+			return err
+		}
 		r = run()
-		g.Expect(r.Attempted).To(Equal(1), "terminating pods don't consume batch slots")
+		g.Expect(r.Accepted).To(Equal(2))
 		g.Expect(r.PendingPods).To(BeEmpty())
 		g.Expect(podNames(r.TerminatingPods)).To(Equal([]string{"pod-00"}))
 		g.Expect(r.Completed).To(BeFalse())
@@ -91,7 +98,7 @@ func TestDrainObservesBeforeCompleting(t *testing.T) {
 		g.Expect(r.Completed).To(BeFalse())
 		g.Expect(server.lists.Load()).To(Equal(lists+1), "no refresh if no eviction was attempted")
 		g.Expect(time.Since(start)).To(BeZero(), "do not wait for termination")
-		g.Expect(server.removePod(t.Context(), pod.Name)).To(Succeed())
+		g.Expect(server.removePod(t.Context(), "pod-00")).To(Succeed())
 		r = run()
 		g.Expect(r.Completed).To(BeTrue())
 		g.Expect(r.Attempted).To(BeZero())
@@ -99,114 +106,209 @@ func TestDrainObservesBeforeCompleting(t *testing.T) {
 }
 
 func TestDrainClassifiesEvictionResults(t *testing.T) {
+	missing := apierrors.NewNotFound(drainPodsResource, "pod-00")
+	denied := apierrors.NewTooManyRequests("PDB denial", 0)
+	conflict := apierrors.NewConflict(drainPodsResource, "pod-00", errors.New("version conflict"))
 	for _, tc := range []struct {
-		name       string
-		err        error
-		gone       bool
-		blocked    bool
-		retryAfter string
-		cooldown   time.Duration
+		name, change string
+		err          error
+		blocked      bool
 	}{
-		{"missing endpoint", apierrors.NewNotFound(drainPodsResource, "pod-00"), false, false, "", 5 * time.Second},
-		{"pod gone", apierrors.NewNotFound(drainPodsResource, "pod-00"), true, false, "", 0},
-		{"conflict", apierrors.NewConflict(drainPodsResource, "pod-00", errors.New("version conflict")), false, true, "", 5 * time.Second},
-		{"429 with advice", apierrors.NewTooManyRequests("rate limited", 9), false, true, "", 9 * time.Second},
-		{"429 with header", apierrors.NewTooManyRequests("PDB denial", 0), false, true, "30", 30 * time.Second},
-		{"forbidden", apierrors.NewForbidden(drainPodsResource, "pod-00", errors.New("denied")), false, true, "", 5 * time.Second},
-		{"server error", apierrors.NewInternalError(errors.New("server error")), false, false, "", 5 * time.Second},
-		{"network timeout but pod gone", context.DeadlineExceeded, true, false, "", 0},
-		{"request timeout", context.DeadlineExceeded, false, false, "", 5 * time.Second},
+		{"missing endpoint", "", missing, false},
+		{"pod gone", "deleted", missing, false},
+		{"pod terminating", "terminating", denied, false},
+		{"pod replaced", "replaced", conflict, false},
+		{"conflict", "", conflict, true},
+		{"PDB denial", "", denied, true},
+		{"forbidden", "", apierrors.NewForbidden(drainPodsResource, "pod-00", errors.New("denied")), true},
+		{"server error", "", apierrors.NewInternalError(errors.New("server error")), false},
+		{"HTTP request timeout", "", apierrors.NewGenericServerResponse(http.StatusRequestTimeout, "POST", drainPodsResource, "pod-00", "timeout", 0, false), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				g := NewWithT(t)
-				server := newDrainTestServer(drainTestPods(drainTestNode, 2)...)
-				server.evict = func(req *http.Request, name string) error {
-					if name == "pod-01" || tc.gone {
-						if err := server.removePod(req.Context(), name); err != nil || name == "pod-01" {
-							return err
-						}
-					}
-					if errors.Is(tc.err, context.DeadlineExceeded) {
-						<-req.Context().Done()
-					}
-					return tc.err
+			g := NewWithT(t)
+			server := newDrainTestServer(drainTestPods(drainTestNode, 2)...)
+			server.evict = func(req *http.Request, name string) error {
+				ctx := req.Context()
+				if name == "pod-01" {
+					return server.removePod(ctx, name)
 				}
-				var attempts atomic.Int32
-				manager := newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
-					if req.Method == http.MethodDelete {
-						t.Error("Eviction errors must not trigger Pod DELETE")
+				pods := server.pods.CoreV1().Pods(testNamespace)
+				switch tc.change {
+				case "deleted":
+					if err := server.removePod(ctx, name); err != nil {
+						return err
 					}
-					resp, err := server.roundTrip(req)
-					if req.Method == http.MethodPost {
-						attempts.Add(1)
-						if resp != nil && resp.StatusCode == 429 && tc.retryAfter != "" {
-							resp.Header.Set("Retry-After", tc.retryAfter)
-						}
+				case "terminating":
+					pod := newDrainTestPod(name, drainTestNode)
+					pod.DeletionTimestamp = ptr.To(metav1.Now())
+					if _, err := pods.Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
+						return err
 					}
-					return resp, err
-				}, defaultDrainConfig(5))
-				schedule := newTestSchedule()
-				result, err := manager.DrainOnce(t.Context(), drainTestNode, &schedule, nil, nil)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(attempts.Load()).To(Equal(int32(2)))
-				g.Expect(result.InventoryKnown).To(BeTrue())
-				g.Expect(result.Accepted).To(Equal(1), "one denial must not cancel another eviction")
-				g.Expect(result.Completed).To(Equal(tc.gone))
-				if tc.gone {
-					g.Expect(result.AttemptErr).NotTo(HaveOccurred())
-					g.Expect(schedule.attempts).To(BeEmpty())
-					return
+				case "replaced":
+					if err := server.removePod(ctx, name); err != nil {
+						return err
+					}
+					pod := newDrainTestPod(name, drainTestNode)
+					pod.UID = "replacement"
+					if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+						return err
+					}
 				}
-				g.Expect(result.BlockedErr != nil).To(Equal(tc.blocked))
-				g.Expect(result.AttemptErr != nil).To(Equal(!tc.blocked))
+				return tc.err
+			}
+			manager := newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodDelete {
+					t.Error("Eviction errors must not trigger Pod DELETE")
+				}
+				return server.roundTrip(req)
+			}, defaultDrainConfig())
+			result, err := manager.DrainOnce(t.Context(), drainTestNode, nil, nil)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.InventoryKnown).To(BeTrue())
+			g.Expect(result.Attempted).To(Equal(2))
+			g.Expect(result.Accepted).To(Equal(1), "one denial must not cancel another eviction")
+			g.Expect(result.Completed).To(Equal(tc.change == "deleted"))
+			g.Expect(result.BlockedErr != nil).To(Equal(tc.blocked))
+			g.Expect(result.AttemptErr != nil).To(Equal(tc.change == "" && !tc.blocked))
+			if tc.blocked {
+				g.Expect(podNames(result.BlockedPods)).To(Equal([]string{"pod-00"}))
+			} else {
+				g.Expect(result.BlockedPods).To(BeEmpty())
+			}
+			switch tc.change {
+			case "terminating":
+				g.Expect(podNames(result.TerminatingPods)).To(Equal([]string{"pod-00"}))
+				g.Expect(result.requeueAfter()).To(Equal(DrainTerminatingRequeueInterval))
+			case "replaced":
+				g.Expect(result.PendingPods).To(HaveLen(1))
+				g.Expect(result.PendingPods[0].UID).To(Equal(types.UID("replacement")))
+			case "":
+				g.Expect(podNames(result.PendingPods)).To(Equal([]string{"pod-00"}))
+				g.Expect(result.requeueAfter()).To(Equal(DrainPendingRequeueInterval))
 				if apierrors.IsNotFound(tc.err) {
 					g.Expect(result.AttemptErr).To(MatchError(ContainSubstring("eviction subresource unavailable")))
 				}
-				g.Expect(result.NextRetryAt.Sub(time.Now())).To(Equal(tc.cooldown))
-				g.Expect(result.requeueAfter(time.Now())).To(Equal(tc.cooldown))
-				result, err = manager.DrainOnce(t.Context(), drainTestNode, &schedule, nil, nil)
-				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
+}
+
+func TestDrainRequestTimeoutDoesNotStopDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		server := newDrainTestServer(drainTestPods(drainTestNode, 2)...)
+		server.evict = func(req *http.Request, name string) error {
+			if name == "pod-00" {
+				<-req.Context().Done()
+				return req.Context().Err()
+			}
+			return server.removePod(req.Context(), name)
+		}
+		config := defaultDrainConfig()
+		config.EvictionConcurrency = 1
+		manager := newTestDrainManager(t, server.roundTrip, config)
+		start := time.Now()
+		result, err := manager.DrainOnce(t.Context(), drainTestNode, nil, nil)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(time.Since(start)).To(Equal(DefaultEvictionRequestTimeout))
+		g.Expect(result.AttemptErr).To(MatchError(context.DeadlineExceeded))
+		g.Expect(result.BudgetExhausted).To(BeFalse())
+		g.Expect(result.Attempted).To(Equal(2))
+		g.Expect(result.Accepted).To(Equal(1))
+		g.Expect(podNames(result.PendingPods)).To(Equal([]string{"pod-00"}))
+	})
+}
+
+func TestDrainRetryAfterIsBoundedByRequestContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		server := newDrainTestServer(drainTestPods(drainTestNode, 1)...)
+		server.evict = func(*http.Request, string) error { return apierrors.NewTooManyRequests("rate limited", 0) }
+		var posts atomic.Int32
+		manager := newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
+			resp, err := server.roundTrip(req)
+			if req.Method == http.MethodPost && resp != nil {
+				posts.Add(1)
+				resp.Header.Set("Retry-After", "30")
+			}
+			return resp, err
+		}, defaultDrainConfig())
+
+		start := time.Now()
+		result, err := manager.DrainOnce(t.Context(), drainTestNode, nil, nil)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(time.Since(start)).To(Equal(DefaultEvictionRequestTimeout))
+		g.Expect(posts.Load()).To(Equal(int32(1)))
+		g.Expect(result.Attempted).To(Equal(1))
+		g.Expect(result.Accepted).To(BeZero())
+		g.Expect(result.Completed || result.BudgetExhausted).To(BeFalse())
+		g.Expect(result.requeueAfter()).To(Equal(DrainPendingRequeueInterval))
+
+		server.evict = nil
+		result, err = manager.DrainOnce(t.Context(), drainTestNode, nil, nil)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(posts.Load()).To(Equal(int32(2)), "the next round must not inherit Retry-After")
+		g.Expect(result.Attempted).To(Equal(1))
+		g.Expect(result.Completed).To(BeTrue())
+	})
+}
+
+func TestDrainFailsClosedWhenDispatchCannotBeVerified(t *testing.T) {
+	for _, mode := range []string{"read failure", "inactive", "budget", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				server := newDrainTestServer(drainTestPods(drainTestNode, 1)...)
+				manager := newTestDrainManager(t, server.roundTrip, defaultDrainConfig())
+				verifyErr := errors.New("APIReader unavailable")
+				result, err := manager.DrainOnce(ctx, drainTestNode, nil, func(ctx context.Context) error {
+					switch mode {
+					case "inactive":
+						return errMaintenanceInactive
+					case "budget":
+						<-ctx.Done()
+						return ctx.Err()
+					case "cancel":
+						cancel()
+						return ctx.Err()
+					default:
+						return verifyErr
+					}
+				})
+				g.Expect(result.Started && result.InventoryKnown && !result.Completed).To(BeTrue())
 				g.Expect(result.Attempted).To(BeZero())
-				g.Expect(result.HasEligiblePending).To(BeFalse())
-				if tc.blocked {
-					g.Expect(podNames(result.BlockedPods)).To(Equal([]string{"pod-00"}))
+				g.Expect(server.lists.Load()).To(Equal(int32(1)))
+				g.Expect(result.BudgetExhausted).To(Equal(mode == "budget"))
+				switch mode {
+				case "inactive":
+					g.Expect(err).To(MatchError(errMaintenanceInactive))
+				case "cancel":
+					g.Expect(err).To(MatchError(context.Canceled))
+				default:
+					g.Expect(err).NotTo(HaveOccurred())
+					if mode == "budget" {
+						verifyErr = context.DeadlineExceeded
+					}
+					g.Expect(result.DispatchErr).To(MatchError(verifyErr))
+					g.Expect(result.requeueAfter()).To(Equal(DrainErrorRequeueInterval))
 				}
-				time.Sleep(tc.cooldown)
-				server.evict = func(*http.Request, string) error { return nil }
-				result, err = manager.DrainOnce(t.Context(), drainTestNode, &schedule, nil, nil)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(result.Completed).To(BeFalse(), "accepted is not deleted")
-				g.Expect(result.Accepted).To(Equal(1))
-				g.Expect(result.BlockedPods).To(BeEmpty())
-				g.Expect(result.AttemptErr).NotTo(HaveOccurred())
 			})
 		})
 	}
 }
 
-func TestDrainFailsClosedWhenDispatchCannotBeVerified(t *testing.T) {
-	g := NewWithT(t)
-	server := newDrainTestServer(drainTestPods(drainTestNode, 1)...)
-	manager := newTestDrainManager(t, server.roundTrip, defaultDrainConfig(1))
-	schedule := newTestSchedule()
-	verifyErr := errors.New("APIReader unavailable")
-	result, err := manager.DrainOnce(t.Context(), drainTestNode, &schedule, nil, func(ctx context.Context) error {
-		_, hasDeadline := ctx.Deadline()
-		g.Expect(hasDeadline).To(BeTrue())
-		return verifyErr
-	})
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(errors.Is(result.DispatchErr, verifyErr)).To(BeTrue())
-	g.Expect(result.Started && result.InventoryKnown && !result.Completed).To(BeTrue())
-	g.Expect(result.Attempted).To(BeZero())
-	g.Expect(result.requeueAfter(time.Now())).To(Equal(DrainErrorRequeueInterval))
-}
-
 func TestDrainFinalObservationFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)
-		server := newDrainTestServer(drainTestPods(drainTestNode, 1)...)
+		server := newDrainTestServer(drainTestPods(drainTestNode, 2)...)
+		server.evict = func(req *http.Request, name string) error {
+			if name == "pod-00" {
+				return apierrors.NewTooManyRequests("PDB denial", 0)
+			}
+			return server.removePod(req.Context(), name)
+		}
 		start := time.Now()
 		manager := newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/api/v1/pods" && server.lists.Load() == 1 {
@@ -217,61 +319,57 @@ func TestDrainFinalObservationFailure(t *testing.T) {
 				return nil, req.Context().Err()
 			}
 			return server.roundTrip(req)
-		}, defaultDrainConfig(5))
-		schedule := newTestSchedule()
-		result, err := manager.DrainOnce(t.Context(), drainTestNode, &schedule, nil, nil)
+		}, defaultDrainConfig())
+		result, err := manager.DrainOnce(t.Context(), drainTestNode, nil, nil)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(result.Accepted).To(Equal(1))
 		g.Expect(result.InventoryErr).To(MatchError(context.DeadlineExceeded))
 		g.Expect(result.BudgetExhausted && result.HasInventory).To(BeTrue())
 		g.Expect(result.InventoryKnown || result.Completed).To(BeFalse())
-		g.Expect(podNames(result.PendingPods)).To(Equal([]string{"pod-00"}))
+		g.Expect(podNames(result.PendingPods)).To(ConsistOf("pod-00", "pod-01"))
+		g.Expect(podNames(result.BlockedPods)).To(Equal([]string{"pod-00"}))
+		g.Expect(result.BlockedErr).To(MatchError(ContainSubstring("PDB denial")))
+		g.Expect(result.requeueAfter()).To(Equal(DrainErrorRequeueInterval))
 	})
 }
 
 func TestDrainBoundedDispatch(t *testing.T) {
-	for _, mode := range []string{"batch limit", "cancel", "budget"} {
+	for _, mode := range []string{"all pods", "cancel", "budget"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := NewWithT(t)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				server := newDrainTestServer(drainTestPods(drainTestNode, 9)...)
+				const total = 53
+				server := newDrainTestServer(drainTestPods(drainTestNode, total)...)
 				var started, active atomic.Int32
 				finish := make(chan struct{})
-				server.evict = func(req *http.Request, name string) error {
+				server.evict = func(req *http.Request, _ string) error {
 					started.Add(1)
-					if active.Add(1) > 2 {
+					if active.Add(1) > DefaultEvictionConcurrency {
 						t.Error("eviction concurrency exceeded")
 					}
 					defer active.Add(-1)
-					switch mode {
-					case "batch limit":
-						<-finish
-						if name == "pod-02" {
-							time.Sleep(time.Millisecond) // finish after pod-03 or pod-04
-						}
-						return nil
-					default:
+					if mode != "all pods" {
 						<-req.Context().Done()
-						<-finish // the manager must join, even after cancellation
-						return req.Context().Err()
 					}
+					<-finish // the manager must join, even after cancellation
+					return req.Context().Err()
 				}
-				config := defaultDrainConfig(5)
-				config.EvictionConcurrency = 2
-				config.EvictionRequestTimeout = time.Minute
+				config := defaultDrainConfig()
+				if mode == "budget" {
+					config.EvictionRequestTimeout = time.Minute
+				}
 				manager := newTestDrainManager(t, server.roundTrip, config)
-				schedule := newTestSchedule()
 				var result DrainResult
 				var err error
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					result, err = manager.DrainOnce(ctx, drainTestNode, &schedule, nil, nil)
+					result, err = manager.DrainOnce(ctx, drainTestNode, nil, nil)
 				}()
 				synctest.Wait()
-				g.Expect(started.Load()).To(Equal(int32(2)))
+				g.Expect(started.Load()).To(Equal(int32(DefaultEvictionConcurrency)))
 				if mode == "cancel" {
 					cancel()
 				} else if mode == "budget" {
@@ -282,14 +380,13 @@ func TestDrainBoundedDispatch(t *testing.T) {
 				close(finish)
 				<-done
 				g.Expect(active.Load()).To(BeZero())
-				want := 2
-				if mode == "batch limit" {
-					want = 5
+				want := DefaultEvictionConcurrency
+				if mode == "all pods" {
+					want = total
+					g.Expect(result.Accepted).To(Equal(total))
 				}
 				g.Expect(started.Load()).To(Equal(int32(want)))
 				g.Expect(result.Attempted).To(Equal(want))
-				g.Expect(schedule.cursor.name).To(Equal(fmt.Sprintf("pod-%02d", want-1)))
-				g.Expect(schedule.attempts).To(HaveLen(want))
 				g.Expect(result.BudgetExhausted).To(Equal(mode == "budget"))
 				if mode == "cancel" {
 					g.Expect(err).To(MatchError(context.Canceled))
@@ -298,6 +395,7 @@ func TestDrainBoundedDispatch(t *testing.T) {
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(result.InventoryKnown).To(BeTrue())
 					g.Expect(server.lists.Load()).To(Equal(int32(2)))
+					g.Expect(result.requeueAfter()).To(Equal(DrainPendingRequeueInterval))
 				}
 			})
 		})
@@ -314,7 +412,7 @@ func TestDrainUsesOfficialPodFilters(t *testing.T) {
 	emptyDir.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 	bare.DeletionTimestamp = ptr.To(metav1.NewTime(time.Now().Add(-24 * time.Hour)))
 	cs := fake.NewSimpleClientset(daemon, orphan, mirror, emptyDir, bare, &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "agent", Namespace: testNamespace}})
-	manager, err := NewDrainManager(cs, defaultDrainConfig(5))
+	manager, err := NewDrainManager(cs, defaultDrainConfig())
 	g.Expect(err).NotTo(HaveOccurred())
 	list, err := manager.ListPodsForDeletion(t.Context(), drainTestNode)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -328,8 +426,7 @@ func TestDrainUsesOfficialPodFilters(t *testing.T) {
 	g.Expect(err).To(MatchError(ContainSubstring("cannot query DaemonSets")))
 	g.Expect(list.Pods()).To(HaveLen(2), "allowed pods must not override fatal filter errors")
 	cs.ClearActions()
-	schedule := newTestSchedule()
-	result, err := manager.DrainOnce(t.Context(), drainTestNode, &schedule, nil, nil)
+	result, err := manager.DrainOnce(t.Context(), drainTestNode, nil, nil)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.InventoryErr).To(MatchError(ContainSubstring("cannot query DaemonSets")))
 	g.Expect(result.InventoryKnown || result.Completed).To(BeFalse())
@@ -359,13 +456,11 @@ func drainTestPods(nodeName string, count int) []runtime.Object {
 	return pods
 }
 
-func newTestSchedule() drainSchedule { return drainSchedule{attempts: make(map[podKey]podAttempt)} }
-
 // Use a real typed REST client for Context, UID serialization and concurrent requests.
 func newTestDrainManager(t *testing.T, transport leaseTestTransport, config DrainConfig) *DrainManager {
 	t.Helper()
 	g := NewWithT(t)
-	manager, err := createDrainer(&rest.Config{Host: "https://test", QPS: -1, Transport: transport}, config.BatchSize)
+	manager, err := createDrainer(&rest.Config{Host: "https://test", QPS: -1, Transport: transport})
 	g.Expect(err).NotTo(HaveOccurred())
 	manager.config = config
 	return manager

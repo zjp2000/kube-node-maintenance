@@ -85,12 +85,12 @@ func (r *NodeMaintenanceReconciler) ensureOriginalScheduling(ctx context.Context
 }
 
 func updateDrainInventory(status *v1beta1.NodeMaintenanceStatus, result DrainResult) {
+	status.BlockedEvictions = sortedPodRefs(result.BlockedPods)
 	if !result.HasInventory {
 		return
 	}
 	status.PendingEvictions = sortedPodRefs(result.PendingPods)
 	status.TerminatingPods = sortedPodRefs(result.TerminatingPods)
-	status.BlockedEvictions = sortedPodRefs(result.BlockedPods)
 }
 
 func sortedPodRefs(pods []corev1.Pod) []v1beta1.PodReference {

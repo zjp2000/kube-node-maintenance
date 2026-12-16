@@ -97,13 +97,12 @@ var _ = BeforeSuite(func() {
 	fakeRecorder = record.NewFakeRecorder(20)
 	// Create a ReconcileNodeMaintenance object with the scheme and fake client
 	r = &NodeMaintenanceReconciler{
-		Client:         k8sManager.GetClient(),
-		APIReader:      k8sManager.GetAPIReader(),
-		Scheme:         scheme.Scheme,
-		MgrConfig:      cfg,
-		LeaseManager:   leaseManager,
-		Recorder:       fakeRecorder,
-		DrainBatchSize: DefaultDrainBatchSize,
+		Client:       k8sManager.GetClient(),
+		APIReader:    k8sManager.GetAPIReader(),
+		Scheme:       scheme.Scheme,
+		MgrConfig:    cfg,
+		LeaseManager: leaseManager,
+		Recorder:     fakeRecorder,
 	}
 	ctx, cancel = context.WithCancel(ctrl.SetupSignalHandler())
 
