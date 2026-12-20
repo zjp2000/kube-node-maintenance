@@ -1,26 +1,24 @@
-# kube-node-maintenance
+# Kube Node Maintenance（KNM）
 
-基于 Kubernetes Operator 模式的声明式节点维护控制器（KNM）。
+KNM 通过 Kubernetes 自定义资源管理节点维护。创建 `NodeMaintenance` 后，控制器限制常规调度，驱逐符合条件的 Pod，并在维护期间持续检查节点。删除该资源后，控制器按维护前的记录恢复调度状态。
 
-通过 `NodeMaintenance` 自定义资源声明维护意图，控制器持续限制节点常规调度、驱逐符合规则的 Pod，并在维护结束后恢复节点原有的调度状态。
+适用于操作系统升级、运行时升级和硬件检修。升级、重启及检修由管理员或外部平台执行。
 
-适用于操作系统升级、容器运行时升级、硬件检修等场景，可作为运维平台的节点维护基础组件。实际升级、重启及检修由管理员或外部系统执行。
+[快速开始](#快速开始) · [故障排查](#故障排查) · [开发与测试](#开发与测试) · [架构设计](ARCHITECTURE.md)
 
 ## 核心特性
 
-- **声明式维护**：创建 CR 开始维护，删除 CR 退出维护；支持幂等协调、自动重试及控制器重启后的恢复。
-- **事件驱动**：监听 Node 和 Pod 变化，修复调度状态漂移，处理维护期间新增的驱逐目标，并通过定期复查兜底。
-- **无状态异步驱逐**：复用 kubectl drain 的 Pod 过滤逻辑，通过有限并发、时间预算和 Eviction API 推进排空，不在单轮 Reconcile 中等待 Pod 彻底删除。
-- **节点级 Lease 协调**：协调遵循同一协议的维护组件，续期失败时取消本轮工作。
-- **可靠清理**：修改节点前持久化原始调度状态，利用 Finalizer 在 CR 删除前完成必要的清理。
-- **状态可观测**：通过 Ready Condition、Pod 清单和 Kubernetes Events 展示维护进度与异常。
-- **Manager 高可用**：默认三个副本，Controller 采用 Leader Election，所有就绪副本均可提供 Webhook 服务。
+- **声明式维护**。先保存调度快照再修改节点，借助 Finalizer 在删除时恢复初始调度状态。
+- **持续协调**。监听 Node 和 Pod 变化，修复调度约束漂移，处理后续进入节点的 Pod。
+- **异步驱逐**。复用 kubectl drain 的过滤逻辑，通过 Eviction API 尊重 PDB，限制请求并发和单轮耗时。
+- **多副本部署**。默认部署三个 Manager，选举出的 Leader 负责协调，所有就绪副本提供 Webhook。节点操作另用 Lease 协调。
+- **进度可查**。通过 Ready 条件、Pod 清单和 Events 区分等待终止、驱逐受阻与协调异常。
 
-技术栈：Go、Kubebuilder、controller-runtime、client-go、kubectl drain、Kustomize。
+基于 Go、Kubebuilder、controller-runtime 和 client-go 开发，使用 Kustomize 部署。
 
-## 为什么使用 Operator
+## 为什么使用 KNM
 
-`kubectl drain` 提供成熟的节点排空能力。KNM 复用其过滤逻辑，将单次排空操作扩展为持续协调的维护生命周期。
+单次人工排空通常用 `kubectl drain` 即可。若维护窗口持续数小时，平台还需要跟踪进度、处理新进入节点的 Pod，并在操作中断后接续工作。
 
 | 能力 | kubectl drain | KNM |
 | --- | --- | --- |
@@ -30,25 +28,59 @@
 | 维护进度 | 命令输出 | Status 与 Events |
 | 退出维护 | 调用方恢复节点 | 删除 CR，自动清理 |
 
-单次人工排空通常直接使用 `kubectl drain` 即可；KNM 更适合需要持续维护、状态追踪及自动化集成的场景。
 
 ## 维护生命周期
 
 ```mermaid
 flowchart TD
-    A[创建 NodeMaintenance] --> B[持久化 Finalizer / 获取 Lease / 保存调度快照]
-    B --> C[同步 Cordon 与 drain 污点]
-    C --> D[观测 Pod / 异步驱逐]
-    D --> E{可驱逐目标均已消失?}
-    E -->|否| F[等待事件或定时重试]
-    F --> C
-    E -->|是| G[Ready=True]
-    G -->|CR 仍存在 / 持续复查| C
-    H[删除 CR] --> I[按需恢复节点调度状态]
-    I --> J[释放自身 Lease / 移除 Finalizer]
+    A[创建维护资源] --> B[限制调度并检查 Pod]
+    B --> C{目标 Pod 已全部消失？}
+    C -->|否| D[驱逐待处理 Pod 或等待终止]
+    D -->|事件或定时复查| B
+    C -->|是| E[Ready=True]
+    E -->|持续复查| B
+    F[任一阶段删除维护资源] --> G[按需恢复调度并清理]
+    G --> H[维护资源删除完成]
 ```
 
-删除请求可以发生在维护的任意阶段。图中省略异常处理和每轮 Lease 确认等细节，完整机制见 [架构设计](ARCHITECTURE.md)。
+**Ready=True 表示最近一次检查通过。** 节点上仍可有 DaemonSet 和静态 Pod。重启前请再次核验工作负载和节点状态，并保留维护资源直至检修结束。
+
+## 运行示例
+
+以下是同一维护请求在不同时刻的示意输出。PDB 阻塞仅是可能出现的情况。
+
+```console
+$ kubectl get nm
+NAME                 READY   REASON
+maintenance-worker   False   Draining
+
+$ kubectl get nm
+NAME                 READY   REASON
+maintenance-worker   False   EvictionBlocked
+
+$ kubectl get nm
+NAME                 READY   REASON
+maintenance-worker   True    MaintenanceActive
+```
+
+当驱逐请求返回 HTTP 429 时，可从 `status` 定位相关 Pod。以下节选省略了 UID 和条件时间等字段。
+
+```yaml
+status:
+  originalScheduling: Uncordoned
+  pendingEvictions:
+    - namespace: default
+      name: api-7d8f9c-x2k9p
+  blockedEvictions:
+    - namespace: default
+      name: api-7d8f9c-x2k9p
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: EvictionBlocked
+```
+
+同一个 Pod 会同时出现在待驱逐和受阻清单中。已进入删除流程的目标记录在 `terminatingPods`，下一轮确认它消失后才从清单中移除。
 
 ## 快速开始
 
@@ -56,7 +88,7 @@ flowchart TD
 
 ### 1. 准备环境
 
-需要 Go 1.26+、Docker、kind、kubectl、make，以及可下载依赖与镜像的网络环境。以下命令使用 Bash。
+需要 Git、Go 1.26+、Docker、kind、kubectl、make，以及可下载依赖与镜像的网络环境。以下命令使用 Bash。
 
 ```bash
 kind create cluster --name maintenance --config=- <<'YAML'
@@ -91,75 +123,81 @@ kubectl -n kube-node-maintenance-system rollout status \
   deployment/kube-node-maintenance-controller-manager --timeout=180s
 ```
 
-默认部署包含 CRD、RBAC、Controller Manager 和 Validating Webhook。创建维护请求前，确认 Webhook 服务、TLS 证书和 CA 注入均已就绪。
+默认部署包含 CRD、RBAC、Manager 和 Validating Webhook。下一步使用服务端 dry-run 检查准入链路。
 
-### 3. 开始维护
+### 3. 创建维护请求
+
+> **先评估数据与服务风险。** KNM 可能驱逐无控制器的 Pod 和使用 `emptyDir` 的 Pod，导致工作负载无法自动重建或本地数据丢失。确认目标节点上的 KNM、cert-manager 等组件迁移后仍可提供服务。
 
 ```bash
 kubectl get nodes
 kubectl get pods -A -o wide
 ```
 
-选择实际存在的 worker 节点，确认维护该节点不会导致 KNM、cert-manager 等关键组件失去服务能力。
+以下命令在同一个 Bash 会话中执行。将 `NODE` 设为测试集群中的 worker 名称。维护资源为集群级，名称必须与目标节点名一致，创建后不能更换目标。旧请求删除完成前无法为同一节点创建新请求。
 
-将以下内容保存为 `maintenance.yaml`，如目标节点不是 `maintenance-worker`，请同时替换两个名称，并相应调整后续命令。`NodeMaintenance` 是集群级资源，必须显式设置 `metadata.name`，且与 `spec.nodeName` 相同；创建后不能修改目标节点。同一节点名同时只能对应一个维护 CR，包括正在删除的 CR。
-
-```yaml
+```bash
+NODE=maintenance-worker
+cat > maintenance.yaml <<YAML
 apiVersion: nodemaintenance.zjp2000.github.io/v1beta1
 kind: NodeMaintenance
 metadata:
-  name: maintenance-worker
+  name: ${NODE}
 spec:
-  nodeName: maintenance-worker
+  nodeName: ${NODE}
   reason: Operating system upgrade
+YAML
+
+kubectl create --dry-run=server -f maintenance.yaml
 ```
 
+预检成功后再提交请求。使用 `create` 可避免意外更新已有维护资源。
+
 ```bash
-kubectl apply -f maintenance.yaml
-kubectl get nm maintenance-worker
-kubectl wait --for=condition=Ready nm/maintenance-worker --timeout=10m
+kubectl create -f maintenance.yaml
+kubectl get nm "$NODE"
+kubectl wait --for=condition=Ready "nm/$NODE" --timeout=10m
 ```
 
-更多示例见 [config/samples](config/samples)。
-
-### 4. 查看维护状态
+### 4. 核验维护状态
 
 ```bash
-kubectl describe nm maintenance-worker
-kubectl get nm maintenance-worker -o yaml
-kubectl get pods -A --field-selector spec.nodeName=maintenance-worker
+kubectl describe nm "$NODE"
+kubectl get nm "$NODE" -o yaml
+kubectl get node "$NODE"
+kubectl get pods -A --field-selector "spec.nodeName=$NODE"
 ```
 
-| Ready | Reason | 含义 |
-| --- | --- | --- |
-| True | MaintenanceActive | 最近一轮确认调度约束已设置且可驱逐目标均已消失 |
-| False | Draining | 仍有待驱逐或正在终止的目标 Pod |
-| False | EvictionBlocked | 本轮 Eviction 收到 HTTP 429，可能是 PDB 拒绝或 API 限流 |
-| False | NodeNotFound | 目标节点不存在 |
-| Unknown | ReconcileError | 协调失败、Lease 被其他组件占用等 |
-| Unknown | LeaseLost | 本轮 Lease 续期失败 |
+等待超时只会结束本地等待，控制器仍会继续维护。可根据下方的状态表排查，或删除请求取消维护。
 
-Status 中的 `pendingEvictions`、`terminatingPods`、`blockedEvictions` 分别记录待驱逐、正在终止和本轮明确收到 429 的目标 Pod。清单是最近可信的观测，可能滞后于实际状态；阻塞清单并不涵盖尚未尝试的 Pod。
-
-**Ready=True 并不意味着节点上没有任何 Pod，也不代表维护流程已经结束。** 执行重启或检修前仍需核验节点及工作负载状态。CR 存在期间控制器会继续协调。
-
-### 5. 结束维护
+### 5. 退出维护
 
 ```bash
-kubectl delete nm maintenance-worker --timeout=5m
-kubectl get node maintenance-worker
+kubectl delete nm "$NODE" --timeout=5m
+kubectl get node "$NODE" -o yaml
 ```
 
-控制器根据维护前的调度快照恢复节点，并清理自身维护污点及 Lease。原本已 cordon 的节点不会被自动 uncordon；没有保存快照的请求不会修改节点。
+检查自定义 drain 污点是否已移除。原本已 cordon 的节点会保持不可调度。取消维护无法撤销已被 API Server 接受的驱逐请求。
 
-如果删除长时间未完成，请检查 CR、Node、Lease 和 Manager 日志，不要直接移除 Finalizer 绕过清理：
+## 故障排查
+
+| Ready / Reason | 优先检查 |
+| --- | --- |
+| `True / MaintenanceActive` | 确认节点调度约束及剩余 Pod 符合检修要求 |
+| `False / Draining` | 查看待驱逐和终止中清单，检查 Pod 宽限期、Finalizer 和 kubelet |
+| `False / EvictionBlocked` | 对照 `kubectl get pdb -A` 检查中断预算，也可能是 API 限流 |
+| `False / NodeNotFound` | 检查目标是否已删除，同名节点重建时核对 UID 和调度基线 |
+| `Unknown / ReconcileError` | 查看条件消息、事件和日志，核对权限、API 连通性与 Lease 持有者 |
+| `Unknown / LeaseLost` | 本轮续期失败，检查续期日志和当前 Lease，无法仅凭该状态判断是否已被接管 |
+
+**预检失败或删除卡住时**，先看报错和资源状态。Webhook 校验创建及更新。删除请求本身不经过该校验，但移除 Finalizer 仍需更新资源。检查证书、CA 注入、Service 端点和 Manager 日志，避免直接移除 Finalizer。
 
 ```bash
-kubectl get nm maintenance-worker -o yaml
-kubectl get node maintenance-worker -o yaml
-kubectl -n node-coordination get lease node-maintenance-worker -o yaml
-kubectl -n kube-node-maintenance-system logs \
-  -l control-plane=controller-manager --all-containers=true --prefix --tail=100
+NS=kube-node-maintenance-system
+kubectl -n "$NS" get certificate,svc,endpointslices
+kubectl get validatingwebhookconfiguration kube-node-maintenance-validating-webhook-configuration -o yaml
+kubectl -n node-coordination get lease "node-$NODE" -o yaml
+kubectl -n "$NS" logs -l control-plane=controller-manager --all-containers=true --prefix --tail=100
 ```
 
 ## 开发与测试
@@ -173,30 +211,15 @@ kubectl -n kube-node-maintenance-system logs \
 | `make test` | 单元测试与 envtest，包含 fmt、vet，并生成覆盖率 |
 | `make test-e2e` | 独立 kind 集群端到端测试，需要 Docker、kind、kubectl、curl |
 
-GitHub Actions 在 push 和 pull request 时执行 `go mod tidy` 与 `make test`；Race Detector 和 E2E 暂未纳入 CI，可在本地单独执行。
+测试覆盖范围与 CI 入口见[测试策略](ARCHITECTURE.md#11-测试策略)。
 
-```bash
-go tool cover -func=cover.out
-go tool cover -html=cover.out
-```
+## 使用限制与卸载
 
-测试范围及分层设计见 [架构文档](ARCHITECTURE.md#10-测试策略)。
+- Cordon 和 `NoSchedule` 限制常规调度。直接绑定、容忍污点或在途调度仍可能使 Pod 进入节点。PDB 可能长期阻塞驱逐。
+- Manager 使用软反亲和性，未配置 PDB。KNM 不编排多节点维护，也不校验控制平面 quorum。
+- 节点 Lease 默认位于 `node-coordination`，可通过 `LEASE_NAMESPACE` 修改。协作方须使用相同命名空间和协议。Lease 无法保证严格互斥，请勿与上游 NMO 同时管理同一集群。
 
-## 配置与使用限制
-
-- 默认部署 3 个 Manager 副本，使用软反亲和性优先跨节点调度。没有配置 Manager PDB，维护多个节点前应评估关键组件的可用性。
-- 节点 Lease 默认使用 `node-coordination` 命名空间，可通过 Manager 环境变量 `LEASE_NAMESPACE` 修改；协作组件须采用一致的命名空间和协调协议。
-- Cordon 与 `NoSchedule` 不提供强制隔离；直接绑定、容忍相关污点或在途调度仍可能使 Pod 进入节点。PDB 可能长期阻塞后续驱逐。
-- 正常 DaemonSet Pod 和静态 Pod 的 mirror Pod 不在常规驱逐范围内。无控制器或使用 `emptyDir` 的 Pod 可能被驱逐，须评估数据丢失和无法重建的风险。
-- 不提供严格分布式互斥、控制平面 quorum 校验或多节点维护编排；不应与上游 NMO 同时管理同一集群。
-
-内部并发、超时与复查参数见 [默认运行参数](ARCHITECTURE.md#9-默认运行参数)。
-
-卸载前先删除所有维护 CR，确认节点调度状态已恢复，再执行 `make undeploy`。仅在不再需要本次实验集群时执行 `kind delete cluster --name maintenance`。
-
-## 架构设计
-
-组件职责、事件驱动机制、维护生命周期、异步驱逐、Lease 协调、高可用及一致性边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+卸载前用 `kubectl get nm` 确认所有维护请求均已完成清理，核验节点后执行 `make undeploy`。仅在不再需要本次实验集群时执行 `kind delete cluster --name maintenance`。
 
 ## 项目来源与许可证
 
