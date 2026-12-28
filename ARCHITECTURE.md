@@ -119,7 +119,7 @@ Controller 使用固定数量的 Worker。不同 Key 可以并行处理，同一
 | --- | --- |
 | Lease 被其他有效持有者占用 | 正常维护记录 Unknown，按未完成维护间隔重试。删除流程保留 Finalizer 并重试 |
 | Lease 创建竞争返回 AlreadyExists | 定时重试，不视为取得 Lease |
-| 仍有 Pending / Terminating、收到 429 或单轮预算耗尽 | 按未完成维护间隔复查 |
+| 仍有 Pending / Terminating 或收到 429 | 按未完成维护间隔复查 |
 | 最近一轮确认排空 | 按就绪维护间隔复查 |
 | 确认 Node 不存在（正常维护） | 记录 NodeNotFound，等待 Node Watch |
 | 普通 API 错误、单请求超时、续期失败、未解决的版本冲突 | 返回 error，由 WorkQueue 限速重试 |
@@ -233,9 +233,9 @@ sequenceDiagram
 
 ### 6.3 并发与超时
 
-驱逐阶段从 Lease 工作 Context 派生单轮预算 Context，每个请求再设置独立超时。取消或预算耗尽时停止派发，并等待已启动请求退出。预算覆盖 Pod 观测、驱逐前 CR 校验和 Eviction，不限制整个 Reconcile 的耗时，也不覆盖跨轮的 Pod 优雅终止时间。
+Pod 观测、驱逐前 CR 校验和 Eviction 使用可取消的 Lease 工作 Context，不设单轮超时。每个 Eviction 请求有独立超时，超时按操作错误处理。工作 Context 取消时停止派发，并等待已启动的请求退出，不等待 Pod 优雅终止。
 
-预算耗尽通常交给后续轮次。尚无可信清单时保留历史清单并记录 Unknown，已有清单时继续按观测结果和实际错误处理。单请求自身超时仍属于操作错误。并发上限是单轮请求并发，不是整个 Operator 的全局上限，也不限制同时 Terminating 的 Pod 数量。
+并发上限是单轮请求并发，不是整个 Operator 的全局上限，也不限制同时 Terminating 的 Pod 数量。待驱逐 Pod 多或 API 响应慢时，本轮会占用 Worker 更久，Status 更新和同一请求的清理也可能延后。
 
 ### 6.4 Eviction API 与 PDB
 
@@ -352,7 +352,6 @@ Node Patch 的 taint 列表会整体替换，因此必须基于最新 Node 重�
 | Controller | 就绪维护复查 | 60s | 同上 |
 | Drain | 单轮 Eviction 并发数 | 5 | `DefaultDrainConfig()` |
 | Drain | 单请求超时 | 5s | 同上 |
-| Drain | 单轮预算 | 15s | 同上 |
 | 节点 Lease | 命名空间 | `node-coordination` | `LEASE_NAMESPACE` 环境变量 |
 | 节点 Lease | 有效期 | 300s | `internal/controller/lease.go` |
 | 节点 Lease | 续期间隔 | 30s | 同上 |

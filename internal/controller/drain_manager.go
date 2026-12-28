@@ -19,21 +19,18 @@ import (
 const (
 	DefaultEvictionConcurrency    = 5
 	DefaultEvictionRequestTimeout = 5 * time.Second
-	DefaultDrainRoundTimeout      = 15 * time.Second
 )
 
 // DrainConfig controls one round, not the lifetime of a maintenance request.
 type DrainConfig struct {
 	EvictionConcurrency    int
 	EvictionRequestTimeout time.Duration
-	RoundTimeout           time.Duration
 }
 
 func DefaultDrainConfig() DrainConfig {
 	return DrainConfig{
 		EvictionConcurrency:    DefaultEvictionConcurrency,
 		EvictionRequestTimeout: DefaultEvictionRequestTimeout,
-		RoundTimeout:           DefaultDrainRoundTimeout,
 	}
 }
 
@@ -53,8 +50,8 @@ func (r DrainResult) Completed() bool {
 }
 
 func NewDrainManager(client kubernetes.Interface, config DrainConfig) (*DrainManager, error) {
-	if config.EvictionConcurrency <= 0 || config.EvictionRequestTimeout <= 0 || config.RoundTimeout <= 0 {
-		return nil, fmt.Errorf("all drain limits and durations must be positive: %+v", config)
+	if config.EvictionConcurrency <= 0 || config.EvictionRequestTimeout <= 0 {
+		return nil, fmt.Errorf("eviction concurrency and request timeout must be positive: %+v", config)
 	}
 	return &DrainManager{client: client, config: config}, nil
 }
@@ -90,11 +87,6 @@ func (m *DrainManager) Observe(ctx context.Context, nodeName string) (*DrainResu
 	return result, nil
 }
 
-var (
-	errDrainRoundTimeout      = errors.New("drain round budget exhausted")
-	errEvictionRequestTimeout = errors.New("eviction request timeout")
-)
-
 // Evict records 429s without changing the observed inventory or waiting for deletion.
 func (m *DrainManager) Evict(ctx context.Context, result *DrainResult) error {
 	slots := make(chan struct{}, m.config.EvictionConcurrency)
@@ -116,17 +108,11 @@ dispatch:
 			if ctx.Err() != nil {
 				return
 			}
-			requestCtx, cancel := context.WithTimeoutCause(ctx, m.config.EvictionRequestTimeout, errEvictionRequestTimeout)
+			requestCtx, cancel := context.WithTimeout(ctx, m.config.EvictionRequestTimeout)
 			defer cancel()
-			err := m.evictPod(requestCtx, pod)
-			if err == nil {
-				return
+			if err := m.evictPod(requestCtx, pod); err != nil && !errors.Is(err, ctx.Err()) {
+				errs[i] = err
 			}
-			// A request's own timeout is an error, even if the round budget has now run out.
-			if ctx.Err() != nil && errors.Is(err, ctx.Err()) && context.Cause(requestCtx) != errEvictionRequestTimeout {
-				return
-			}
-			errs[i] = err
 		})
 	}
 	requests.Wait()
@@ -136,8 +122,8 @@ dispatch:
 			errs[i] = nil
 		}
 	}
-	if ctx.Err() != nil && context.Cause(ctx) != errDrainRoundTimeout {
-		errs = append(errs, ctx.Err())
+	if err := ctx.Err(); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

@@ -156,9 +156,6 @@ func (r *NodeMaintenanceReconciler) finishNormal(ctx context.Context, nm *v1beta
 	if statusErr := r.updateMaintenanceObservation(ctx, nm, drain, err); statusErr != nil {
 		return ctrl.Result{}, errors.Join(reconcileErr, statusErr)
 	}
-	if errors.Is(err, errDrainRoundTimeout) {
-		return ctrl.Result{RequeueAfter: PendingRequeueInterval}, nil
-	}
 	if err != nil {
 		return ctrl.Result{}, reconcileErr
 	}
@@ -203,14 +200,8 @@ func (r *NodeMaintenanceReconciler) reconcileDelete(ctx context.Context, nm *v1b
 var errMaintenanceInactive = errors.New("maintenance request is no longer active")
 
 func (r *NodeMaintenanceReconciler) reconcileDrain(ctx context.Context, nm *v1beta1.NodeMaintenance) (*DrainResult, error) {
-	roundCtx, cancel := context.WithTimeoutCause(ctx, r.DrainManager.config.RoundTimeout, errDrainRoundTimeout)
-	defer cancel()
-
-	result, err := r.DrainManager.Observe(roundCtx, nm.Spec.NodeName)
+	result, err := r.DrainManager.Observe(ctx, nm.Spec.NodeName)
 	if err != nil {
-		if context.Cause(roundCtx) == errDrainRoundTimeout && errors.Is(err, roundCtx.Err()) {
-			err = errDrainRoundTimeout
-		}
 		return nil, fmt.Errorf("observe pods: %w", err)
 	}
 	if len(result.PendingPods) == 0 {
@@ -218,13 +209,10 @@ func (r *NodeMaintenanceReconciler) reconcileDrain(ctx context.Context, nm *v1be
 	}
 
 	// The watch does not cancel work already in progress.
-	if err := r.verifyMaintenanceActive(roundCtx, nm); err != nil {
-		if context.Cause(roundCtx) == errDrainRoundTimeout && errors.Is(err, roundCtx.Err()) {
-			return result, ctx.Err()
-		}
+	if err := r.verifyMaintenanceActive(ctx, nm); err != nil {
 		return result, err
 	}
-	return result, r.DrainManager.Evict(roundCtx, result)
+	return result, r.DrainManager.Evict(ctx, result)
 }
 
 func (r *NodeMaintenanceReconciler) verifyMaintenanceActive(ctx context.Context, nm *v1beta1.NodeMaintenance) error {

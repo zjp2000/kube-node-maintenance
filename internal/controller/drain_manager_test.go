@@ -35,9 +35,8 @@ var drainPodsResource = schema.GroupResource{Resource: "pods"}
 func TestDrainConfig(t *testing.T) {
 	g := NewWithT(t)
 	for _, invalid := range []DrainConfig{
-		{0, time.Second, time.Second},
-		{5, -time.Second, time.Second},
-		{5, time.Second, 0},
+		{0, time.Second},
+		{5, -time.Second},
 	} {
 		_, err := NewDrainManager(fake.NewSimpleClientset(), invalid)
 		g.Expect(err).To(HaveOccurred(), "%+v", invalid)
@@ -273,7 +272,7 @@ func TestDrainDoesNotListAfterEviction(t *testing.T) {
 }
 
 func TestDrainBoundedDispatch(t *testing.T) {
-	for _, mode := range []string{"all pods", "cancel", "budget"} {
+	for _, mode := range []string{"all pods", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := NewWithT(t)
@@ -299,11 +298,7 @@ func TestDrainBoundedDispatch(t *testing.T) {
 					<-finish // the manager must join, even after cancellation
 					return req.Context().Err()
 				}
-				config := DefaultDrainConfig()
-				if mode == "budget" {
-					config.EvictionRequestTimeout = time.Minute
-				}
-				manager := newTestDrainManager(t, server.roundTrip, config)
+				manager := newTestDrainManager(t, server.roundTrip, DefaultDrainConfig())
 				var result *DrainResult
 				var err error
 				done := make(chan struct{})
@@ -315,8 +310,6 @@ func TestDrainBoundedDispatch(t *testing.T) {
 				g.Expect(started.Load()).To(Equal(int32(DefaultEvictionConcurrency)))
 				if mode == "cancel" {
 					cancel()
-				} else if mode == "budget" {
-					time.Sleep(DefaultDrainRoundTimeout)
 				} else {
 					close(oneSlot)
 					synctest.Wait()
@@ -407,8 +400,6 @@ func newTestDrainManager(t *testing.T, transport leaseTestTransport, config Drai
 }
 
 func observeAndEvict(ctx context.Context, manager *DrainManager, node string) (*DrainResult, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, manager.config.RoundTimeout, errDrainRoundTimeout)
-	defer cancel()
 	result, err := manager.Observe(ctx, node)
 	if err != nil {
 		return nil, err

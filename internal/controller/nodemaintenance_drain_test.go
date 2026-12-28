@@ -25,30 +25,36 @@ import (
 )
 
 func TestReconcileEvictsAllPendingPodsInOneRound(t *testing.T) {
-	g := NewWithT(t)
-	ctx := t.Context()
-	nm, node := leaseTestObjects(false)
-	lm := fakeLeaseManager{acquire: func(context.Context, *corev1.Node) error { return nil }}
-	r := newLeaseTestReconciler(t, lm, interceptor.Funcs{}, nm, node)
-	server := newDrainTestServer(drainTestPods(node.Name, 53)...)
-	r.DrainManager = newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
-		return server.roundTrip(req)
-	}, DefaultDrainConfig())
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		nm, node := leaseTestObjects(false)
+		lm := fakeLeaseManager{acquire: func(context.Context, *corev1.Node) error { return nil }}
+		r := newLeaseTestReconciler(t, lm, interceptor.Funcs{}, nm, node)
+		server := newDrainTestServer(drainTestPods(node.Name, 53)...)
+		server.evict = func(req *http.Request, name string) error {
+			time.Sleep(2 * time.Second)
+			return server.removePod(req.Context(), name)
+		}
+		r.DrainManager = newTestDrainManager(t, server.roundTrip, DefaultDrainConfig())
 
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
-	result, err := r.Reconcile(ctx, req)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(result.RequeueAfter).To(Equal(PendingRequeueInterval))
-	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-	g.Expect(nm.Status.PendingEvictions).To(HaveLen(53))
-	expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
-	g.Expect(server.lists.Load()).To(Equal(int32(1)))
-	result, err = r.Reconcile(ctx, req)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(result.RequeueAfter).To(Equal(MaintenanceCheckInterval))
-	g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
-	g.Expect(nm.Status.PendingEvictions).To(BeEmpty())
-	expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nm)}
+		start := time.Now()
+		result, err := r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(time.Since(start)).To(BeNumerically(">", 15*time.Second), "the former deadline must not cut off eviction dispatch")
+		g.Expect(result.RequeueAfter).To(Equal(PendingRequeueInterval))
+		g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+		g.Expect(nm.Status.PendingEvictions).To(HaveLen(53))
+		expectReady(g, nm, metav1.ConditionFalse, reasonDraining)
+		g.Expect(server.lists.Load()).To(Equal(int32(1)))
+		result, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.RequeueAfter).To(Equal(MaintenanceCheckInterval))
+		g.Expect(r.Get(ctx, req.NamespacedName, nm)).To(Succeed())
+		g.Expect(nm.Status.PendingEvictions).To(BeEmpty())
+		expectReady(g, nm, metav1.ConditionTrue, reasonMaintenanceActive)
+	})
 }
 
 func TestReconcilePersistsDrainStatus(t *testing.T) {
@@ -335,7 +341,7 @@ func TestReconcileDeletionBetweenListAndDispatch(t *testing.T) {
 }
 
 func TestReconcileVerifiesRequestAfterObservation(t *testing.T) {
-	for _, mode := range []string{"gone", "replaced", "finalizer removed", "read failure", "budget", "parent canceled", "no pending", "observation budget"} {
+	for _, mode := range []string{"gone", "replaced", "finalizer removed", "read failure", "parent canceled", "no pending"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := NewWithT(t)
@@ -344,11 +350,9 @@ func TestReconcileVerifiesRequestAfterObservation(t *testing.T) {
 				nm, node := leaseTestObjects(false)
 				nm.Finalizers = []string{v1beta1.NodeMaintenanceFinalizer}
 				nm.Status.OriginalScheduling = v1beta1.SchedulingUncordoned
-				nm.Status.PendingEvictions = testPodRefs("last-seen")
 				apiErr := errors.New("cannot verify CR")
 				key := client.ObjectKeyFromObject(nm)
 				crReads, writes := 0, 0
-				var observed *v1beta1.NodeMaintenance
 				server := newDrainTestServer()
 				if mode != "no pending" {
 					server = newDrainTestServer(drainTestPods(node.Name, 1)...)
@@ -377,9 +381,6 @@ func TestReconcileVerifiesRequestAfterObservation(t *testing.T) {
 						case "parent canceled":
 							cancel()
 							return ctx.Err()
-						case "budget":
-							<-ctx.Done()
-							return ctx.Err()
 						default:
 							t.Error("unnecessary CR verification without pending pods")
 						}
@@ -387,7 +388,6 @@ func TestReconcileVerifiesRequestAfterObservation(t *testing.T) {
 					},
 					SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 						writes++
-						observed = obj.(*v1beta1.NodeMaintenance).DeepCopy()
 						return cl.SubResource(sub).Update(ctx, obj, opts...)
 					},
 				}, nm, node)
@@ -395,16 +395,8 @@ func TestReconcileVerifiesRequestAfterObservation(t *testing.T) {
 					t.Error("must not evict after failed verification or without pending pods")
 					return nil
 				}
-				r.DrainManager = newTestDrainManager(t, func(req *http.Request) (*http.Response, error) {
-					if mode == "observation budget" {
-						server.lists.Add(1)
-						<-req.Context().Done()
-						return nil, req.Context().Err()
-					}
-					return server.roundTrip(req)
-				}, DefaultDrainConfig())
+				r.DrainManager = newTestDrainManager(t, server.roundTrip, DefaultDrainConfig())
 
-				start := time.Now()
 				result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 				g.Expect(server.lists.Load()).To(Equal(int32(1)))
 				switch mode {
@@ -416,16 +408,6 @@ func TestReconcileVerifiesRequestAfterObservation(t *testing.T) {
 					g.Expect(err).To(MatchError(context.Canceled))
 					g.Expect(result).To(Equal(ctrl.Result{}))
 					g.Expect(writes).To(BeZero())
-				case "budget", "observation budget":
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(time.Since(start)).To(Equal(DefaultDrainRoundTimeout))
-					g.Expect(result.RequeueAfter).To(Equal(PendingRequeueInterval))
-					g.Expect(writes).To(Equal(1))
-					if mode == "observation budget" {
-						g.Expect(crReads).To(Equal(1))
-						expectReady(g, observed, metav1.ConditionUnknown, reasonReconcileError)
-						g.Expect(observed.Status.PendingEvictions).To(Equal(testPodRefs("last-seen")))
-					}
 				case "no pending":
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(crReads).To(Equal(1))
