@@ -217,12 +217,10 @@ kubectl -n "$NS" logs -l control-plane=controller-manager --all-containers=true 
 
 - Cordon 和 `NoSchedule` 限制常规调度。直接绑定、容忍污点或在途调度仍可能使 Pod 进入节点。PDB 可能长期阻塞驱逐。
 - Manager 使用软反亲和性，未配置 PDB。KNM 不编排多节点维护，也不校验控制平面 quorum。
-- 节点 Lease 默认位于 `node-coordination`，可通过 `LEASE_NAMESPACE` 修改。协作方须使用相同命名空间和协议。Lease 无法保证严格互斥，请勿与上游 NMO 同时管理同一集群。
+- 节点 Lease 默认位于 `node-coordination`，可通过 `LEASE_NAMESPACE` 修改。协作方须使用相同命名空间和协议。Lease 无法保证严格互斥，请勿让不同的节点维护控制器同时管理同一节点。
 
 卸载前用 `kubectl get nm` 确认所有维护请求均已完成清理，核验节点后执行 `make undeploy`。仅在不再需要本次实验集群时执行 `kind delete cluster --name maintenance`。
 
-## 项目来源与许可证
-
-项目参考并复用了 [medik8s/node-maintenance-operator](https://github.com/medik8s/node-maintenance-operator) 的相关实现，在持续协调、异步驱逐、Lease 续期保护及状态模型等方面进行了调整。
+## 许可证
 
 采用 [Apache License 2.0](LICENSE)，保留相关源文件中的上游版权声明。

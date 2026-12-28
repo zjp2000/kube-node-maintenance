@@ -38,7 +38,7 @@ const (
 	watchTimeout    = 10 * time.Second
 )
 
-var testLog = ctrl.Log.WithName("nmo-controllers-unit-test")
+var testLog = ctrl.Log.WithName("knm-controllers-unit-test")
 var _ = Describe("Node Maintenance", func() {
 
 	var (
@@ -144,8 +144,7 @@ var _ = Describe("Node Maintenance", func() {
 				Expect(isTaintExist(node, drainTaint.Key, corev1.TaintEffectNoSchedule)).To(BeTrue())
 				Expect(node.Spec.Taints).NotTo(ContainElement(builtinUnschedulableTaint), "envtest has no Node controller and KNM does not add the builtin taint")
 
-				const remediationLabel = "remediation.medik8s.io/exclude-from-remediation"
-				Expect(node.Labels).NotTo(HaveKey(remediationLabel))
+				Expect(node.Labels).To(BeEmpty())
 
 				By("Ignoring status-only updates")
 				nodeKey := client.ObjectKeyFromObject(node)
@@ -168,7 +167,8 @@ var _ = Describe("Node Maintenance", func() {
 				currentNode := node.DeepCopy()
 				currentNode.Spec.Unschedulable = false
 				currentNode.Spec.Taints = getNode(node.Name).Spec.Taints
-				currentNode.Labels = map[string]string{remediationLabel: "true"}
+				const externalLabel = "example.com/external-label"
+				currentNode.Labels = map[string]string{externalLabel: "true"}
 				Expect(k8sClient.Update(ctx, currentNode)).To(Succeed())
 				Eventually(func(g Gomega) {
 					g.Expect(k8sClient.Get(ctx, nodeKey, currentNode)).To(Succeed())
@@ -205,7 +205,7 @@ var _ = Describe("Node Maintenance", func() {
 					g.Expect(currentNode.Spec.Unschedulable).To(BeFalse())
 					g.Expect(currentNode.Spec.Taints).NotTo(ContainElement(builtinUnschedulableTaint))
 					g.Expect(isTaintExist(currentNode, drainTaint.Key, drainTaint.Effect)).To(BeFalse())
-					g.Expect(currentNode.Labels).To(HaveKeyWithValue(remediationLabel, "true"))
+					g.Expect(currentNode.Labels).To(HaveKeyWithValue(externalLabel, "true"))
 					_, err := readTestLease(ctx, node)
 					g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 				}, defaultTimeout, defaultInterval).Should(Succeed())
@@ -352,13 +352,10 @@ var _ = Describe("Node Maintenance", func() {
 				}, watchTimeout, defaultInterval).Should(Succeed())
 			})
 		})
-		When("nm CR is deleted and NMO finalizer is already removed", func() {
+		When("nm CR is deleted and the controller finalizer is already removed", func() {
 			BeforeEach(func() {
 				nm = getTestNM(taintedNodeName)
-				// Add a blocker finalizer to keep the NM alive after NMO removes its own
-				// finalizer during deletion. This forces repeated reconciles in the
-				// "deleting + no NMO finalizer" state — the exact edge case where the old
-				// code would fall through to normal reconcile and re-cordon the node.
+				// Keep the NM around after the controller removes its finalizer so we can check that later reconciles do not re-cordon the node.
 				nm.Finalizers = []string{"test/blocker"}
 				Expect(k8sClient.Create(ctx, nm)).To(Succeed())
 				DeferCleanup(func() {
@@ -378,7 +375,7 @@ var _ = Describe("Node Maintenance", func() {
 					expectReady(g, maintenance, metav1.ConditionTrue, reasonMaintenanceActive)
 				}, defaultTimeout, defaultInterval).Should(Succeed())
 
-				By("Deleting the nm CR — NMO will uncordon and remove its finalizer, but test/blocker keeps the object alive")
+				By("Deleting the nm CR while test/blocker keeps the object alive")
 				Expect(k8sClient.Delete(ctx, nm)).To(Succeed())
 
 				By("Waiting for cleanup and finalizer removal")
